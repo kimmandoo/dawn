@@ -6,6 +6,7 @@ import queue
 import re
 import sys
 import threading
+from collections import Counter
 from dataclasses import replace
 
 from PySide6.QtCore import (
@@ -20,7 +21,7 @@ from PySide6.QtCore import (
     Signal,
     Slot,
 )
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -28,6 +29,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -35,6 +37,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSizePolicy,
@@ -42,6 +45,7 @@ from PySide6.QtWidgets import (
     QStyle,
     QStyleOptionButton,
     QStackedWidget,
+    QSystemTrayIcon,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -77,7 +81,7 @@ AUDIO_QUALITIES = [
     ("M4A/AAC · 256 kbps", "m4a:256"),
     ("FLAC · 무손실", "flac:0"),
 ]
-URL_RE = re.compile(r"https?://[^\s]*\.[^\s/][^\s]*", re.IGNORECASE)  # host must contain a dot — avoids partial-URL autostart
+URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 PLAYLIST_RE = re.compile(r"[?&]list=", re.IGNORECASE)
 
 STATUS_TEXT = {
@@ -90,6 +94,8 @@ STATUS_TEXT = {
     "cancelled": "취소됨",
     "skipped": "건너뜀",
 }
+ACTIVE_STATES = ("wait", "extract", "downloading", "postprocess")
+CLEARABLE_STATES = ("done", "skipped", "cancelled")
 STATUS_COLOR = {
     "done": "#28734D",
     "error": "#B63832",
@@ -121,6 +127,56 @@ def human_speed(s) -> str:
 
 def is_playlist_url(url: str) -> bool:
     return bool(PLAYLIST_RE.search(url))
+
+
+def _links_in(text: str):
+    for match in URL_RE.finditer(text):
+        link = match.group()
+        url = QUrl(link, QUrl.StrictMode)
+        host = url.host().rstrip(".")
+        if url.isValid() and ("." in host or ":" in host or host == "localhost"):
+            yield link
+
+
+def _mime_text(mime) -> str:
+    if mime is None:  # An empty system clipboard need not provide a QMimeData.
+        return ""
+    return mime.text() or "\n".join(url.toString(QUrl.FullyEncoded) for url in mime.urls())
+
+
+class LinkInput(QPlainTextEdit):
+    submitted = Signal()
+    linksInserted = Signal()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter) and event.modifiers() in (Qt.NoModifier, Qt.KeypadModifier):
+            self.submitted.emit()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+    def insertFromMimeData(self, source) -> None:
+        text = _mime_text(source)
+        if not text:
+            return
+        has_link = next(_links_in(text), None) is not None
+        cursor = self.textCursor()
+        if (has_link and not cursor.hasSelection() and cursor.atBlockEnd() and not cursor.atBlockStart()
+                and not cursor.block().text()[-1].isspace() and not text[0].isspace()):
+            text = "\n" + text
+        self.insertPlainText(text)
+        if has_link:
+            self.linksInserted.emit()
+
+    def append_links(self, text: str) -> bool:
+        links = "\n".join(_links_in(text))
+        if not links:
+            return False
+        self.appendPlainText(links)
+        self.moveCursor(QTextCursor.End)
+        self.setFocus()
+        self.linksInserted.emit()
+        return True
 
 
 class Dropdown(QComboBox):
@@ -158,35 +214,27 @@ class OptionCheckBox(QCheckBox):
 
 
 class ElidedLabel(QLabel):
-    """QLabel that right-elides long text instead of clipping mid-glyph."""
+    """Elide only when painting; notifications and accessibility get the full text."""
 
     def __init__(self, text="", parent=None):
-        self._full = text
-        super().__init__(text, parent)
+        super().__init__(parent)
         self.setTextFormat(Qt.PlainText)
-        self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setText(text)
 
-    def setText(self, t) -> None:
-        self._full = t
-        super().setText(t)
-        self._elide()
+    def setText(self, text) -> None:
+        super().setText(text)
+        self.setToolTip(text)
 
-    def resizeEvent(self, e) -> None:
-        super().resizeEvent(e)
-        self._elide()
-
-    def _elide(self) -> None:
-        w = self.width() - 4
-        if w > 10 and self._full:
-            super().setText(
-                self.fontMetrics().elidedText(self._full, Qt.ElideRight, w)
-            )
-
-
+    def paintEvent(self, event) -> None:
+        rect = self.contentsRect()
+        text = self.fontMetrics().elidedText(self.text(), Qt.ElideRight, rect.width())
+        painter = QPainter(self)
+        self.style().drawItemText(painter, rect, self.alignment(), self.palette(),
+                                  self.isEnabled(), text, self.foregroundRole())
 
 # ---------------------------------------------------------------------------
-# Worker thread: FIFO queue of jobs, sequential download.
+# Worker thread: FIFO dispatch with bounded parallel downloads.
 # ---------------------------------------------------------------------------
 
 class Worker(QThread):
@@ -198,7 +246,7 @@ class Worker(QThread):
         self._cancels = {}
         self._lock = threading.Lock()
         self._last_emit = {}
-        self.max_parallel = 2  # UI spinbox adjusts live
+        self.max_parallel = 2
         self._running = 0
         self._cv = threading.Condition()
         from concurrent.futures import ThreadPoolExecutor
@@ -273,39 +321,41 @@ class JobRow(QFrame):
     cancelRequested = Signal()
     retryRequested = Signal()
 
-    def __init__(self, url: str, mode: str, parent=None):
+    def __init__(self, job: DownloadJob, parent=None):
         super().__init__(parent)
         self.setObjectName("jobRow")
-        self.status = "wait"
-        self.url = url
-        self.outdir = ""
-        self.output_format = "MP4" if mode == "video" else "음원"
+        self.job = job
+        self.output_format = job.output_format.upper()
 
-        self.icon = QLabel("MP4" if mode == "video" else "음원")
+        self.icon = QLabel(self.output_format)
         self.icon.setObjectName("mediaBadge")
-        self.icon.setFixedSize(48, 36)
+        self.icon.setFixedSize(44, 40)
         self.icon.setAlignment(Qt.AlignCenter)
-        self.title = ElidedLabel(url)
-        self.title.setToolTip(url)
+        self.icon.setToolTip(job.url)
+        self.title = ElidedLabel(job.url)
         self.title.setObjectName("jobTitle")
         self.cancel_btn = QPushButton("취소")
         self.cancel_btn.setMinimumHeight(32)
-        self.cancel_btn.setToolTip("취소")
         self.cancel_btn.clicked.connect(self.cancelRequested)
         self.retry_btn = QPushButton("다시 시도")
         self.retry_btn.setMinimumHeight(32)
         self.retry_btn.setToolTip("같은 설정으로 다시 다운로드")
         self.retry_btn.clicked.connect(self.retryRequested)
-        self.retry_btn.hide()
         self.folder_btn = QPushButton("폴더 열기")
         self.folder_btn.setMinimumHeight(32)
         self.folder_btn.setToolTip("저장 폴더 열기")
-        self.folder_btn.hide()
+
+        self.status_lbl = ElidedLabel()
+        self.status_lbl.setObjectName("statusLbl")
+        labels = QVBoxLayout()
+        labels.setSpacing(3)
+        labels.addWidget(self.title)
+        labels.addWidget(self.status_lbl)
 
         top = QHBoxLayout()
-        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(10)
         top.addWidget(self.icon)
-        top.addWidget(self.title, 1)
+        top.addLayout(labels, 1)
         top.addWidget(self.retry_btn)
         top.addWidget(self.folder_btn)
         top.addWidget(self.cancel_btn)
@@ -314,23 +364,19 @@ class JobRow(QFrame):
         self.bar.setRange(0, 100)
         self.bar.setValue(0)
         self.bar.setTextVisible(False)
-        self.bar.setFixedHeight(6)
-
-        self.status_lbl = ElidedLabel(STATUS_TEXT["wait"])
-        self.status_lbl.setObjectName("statusLbl")
+        self.bar.setFixedHeight(4)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 12, 16, 12)
-        lay.setSpacing(10)
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(8)
         lay.addLayout(top)
         lay.addWidget(self.bar)
-        lay.addWidget(self.status_lbl)
 
         self.folder_btn.clicked.connect(self._open_folder)
+        self.set_state("wait")
 
     def _open_folder(self) -> None:
-        if self.outdir:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(self.outdir))
+        QDesktopServices.openUrl(QUrl.fromLocalFile(self.job.outdir))
 
     def set_state(self, status: str, detail: str = "") -> None:
         self.status = status
@@ -338,7 +384,6 @@ class JobRow(QFrame):
         if detail:
             text = f"{text} — {detail}"
         self.status_lbl.setText(text)
-        self.status_lbl.setToolTip(text)
         color = STATUS_COLOR.get(status)
         self.status_lbl.setStyleSheet(f"color: {color};" if color else "")
         self.bar.setStyleSheet(f"QProgressBar::chunk {{ background: {color}; }}" if color else "")
@@ -347,6 +392,12 @@ class JobRow(QFrame):
         elif status == "wait":
             self.bar.setRange(0, 100)
             self.bar.setValue(0)
+            self.cancel_btn.setEnabled(True)
+            self.cancel_btn.setText("취소")
+            self.cancel_btn.show()
+            self.retry_btn.hide()
+            self.folder_btn.hide()
+            self.setToolTip("")
         if status in ("done", "error", "cancelled", "skipped"):
             self.cancel_btn.hide()
             self.retry_btn.setText("다시 받기" if status == "skipped" else "다시 시도")
@@ -354,21 +405,6 @@ class JobRow(QFrame):
             self.folder_btn.setVisible(status in ("done", "skipped"))
             self.bar.setRange(0, 100)
             self.bar.setValue(100 if status == "done" else 0)
-
-    def reset_for_retry(self) -> None:
-        self.status = "wait"
-        self.retry_btn.hide()
-        self.folder_btn.hide()
-        self.cancel_btn.show()
-        self.cancel_btn.setEnabled(True)
-        self.cancel_btn.setText("취소")
-        self.setToolTip("")
-        self.status_lbl.setToolTip("")
-        self.bar.setRange(0, 100)
-        self.bar.setValue(0)
-        self.status_lbl.setStyleSheet("")
-        self.bar.setStyleSheet("")
-        self.status_lbl.setText(STATUS_TEXT["wait"])
 
     def set_progress(self, fraction, speed=None, eta=None) -> None:
         bits = []
@@ -385,7 +421,6 @@ class JobRow(QFrame):
         if eta:
             bits.append(f"남은 시간 {eta}초")
         self.status = "downloading"
-        self.status_lbl.setStyleSheet("")
         self.status_lbl.setText(f"{self.output_format} · {STATUS_TEXT['downloading']}  {' · '.join(bits)}".rstrip())
 
 
@@ -398,24 +433,23 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_NAME)
-        self.resize(760, 800)
-        self.setMinimumSize(620, 700)
+        self.resize(700, 670)
+        self.setMinimumSize(480, 550)
         self.setAcceptDrops(True)
         self.settings = QSettings("Dawn", "Dawn")
         self._next_id = 1
         self._rows = {}  # id -> (QListWidgetItem, JobRow)
         self._mode = "video"
         self._last_clip = ""
-        from PySide6.QtWidgets import QSystemTrayIcon
-
+        self._input_urls: tuple[str, ...] = ()
         self._tray = QSystemTrayIcon(self)
-        self._tray.setIcon(QIcon(_res("icon.png")))
+        self._tray.setIcon(self.windowIcon())
         if self._tray.isSystemTrayAvailable():
             self._tray.show()
         self._auto_timer = QTimer(self)
         self._auto_timer.setSingleShot(True)
         self._auto_timer.setInterval(700)
-        self._auto_timer.timeout.connect(self._auto_enqueue)
+        self._auto_timer.timeout.connect(self.enqueue)
 
         self.worker = Worker(self)
         self.worker.progressed.connect(self._on_progress)
@@ -425,6 +459,7 @@ class MainWindow(QMainWindow):
         self._load_settings()
         self._update_summary()
         self._update_options_hint()
+        self._on_url_changed()
         self.url_edit.setFocus()
 
         # clipboard watcher (opt-in via adv checkbox)
@@ -437,23 +472,22 @@ class MainWindow(QMainWindow):
         if self.clip_chk.isChecked():
             self._clip_timer.start()
 
-
     # ----- UI -----
 
     def _build_ui(self) -> None:
         root = QWidget()
         root.setObjectName("window")
         lay = QVBoxLayout(root)
-        lay.setContentsMargins(28, 24, 28, 20)
-        lay.setSpacing(16)
+        lay.setContentsMargins(22, 20, 22, 18)
+        lay.setSpacing(14)
 
         header = QHBoxLayout()
         header.setSpacing(12)
         brand = QLabel()
         brand.setObjectName("brandMark")
-        brand.setFixedSize(56, 56)
+        brand.setFixedSize(46, 46)
         brand.setAlignment(Qt.AlignCenter)
-        logo = QPixmap(_res("mascot.png")).scaled(112, 112, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        logo = QPixmap(_res("mascot.png")).scaled(92, 92, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         logo.setDevicePixelRatio(2)
         brand.setPixmap(logo)
         header.addWidget(brand)
@@ -461,7 +495,7 @@ class MainWindow(QMainWindow):
         title_col.setSpacing(2)
         title = QLabel("Dawn")
         title.setObjectName("appTitle")
-        sub = QLabel("좋아하는 콘텐츠를, 간편하게.")
+        sub = QLabel("영상 · 음원 다운로더")
         sub.setObjectName("appSub")
         title_col.addWidget(title)
         title_col.addWidget(sub)
@@ -476,37 +510,55 @@ class MainWindow(QMainWindow):
         card = QFrame()
         card.setObjectName("downloadCard")
         composer = QVBoxLayout(card)
-        composer.setContentsMargins(20, 18, 20, 18)
-        composer.setSpacing(12)
-        heading = QLabel("무엇을 저장할까요?")
+        composer.setContentsMargins(18, 14, 18, 16)
+        composer.setSpacing(10)
+        input_header = QHBoxLayout()
+        heading = QLabel("다운로드 링크")
         heading.setObjectName("sectionTitle")
-        composer.addWidget(heading)
-        url_row = QHBoxLayout()
-        self.url_edit = QLineEdit()
-        self.url_edit.setObjectName("urlInput")
-        self.url_edit.setPlaceholderText("https:// 링크를 붙여넣으세요")
-        self.url_edit.setAccessibleName("다운로드할 링크")
-        self.url_edit.setMinimumHeight(46)
-        self.url_edit.setClearButtonEnabled(True)
-        self.url_edit.setAcceptDrops(False)
-        self.url_edit.textChanged.connect(self._on_url_changed)
-        self.url_edit.returnPressed.connect(self.enqueue)
+        input_header.addWidget(heading)
+        input_header.addStretch()
+        self.clear_input_btn = QPushButton("비우기")
+        self.clear_input_btn.setObjectName("textBtn")
+        self.clear_input_btn.setAccessibleName("입력한 링크 비우기")
+        self.clear_input_btn.setToolTip("입력만 비웁니다. 다운로드 목록은 그대로 유지됩니다.")
+        input_header.addWidget(self.clear_input_btn)
         paste_btn = QPushButton("붙여넣기")
         paste_btn.setObjectName("pasteBtn")
-        paste_btn.setMinimumHeight(46)
+        paste_key = QKeySequence(QKeySequence.StandardKey.Paste).toString(QKeySequence.NativeText)
+        paste_btn.setToolTip(f"복사한 링크를 입력 끝에 추가 ({paste_key})")
         paste_btn.clicked.connect(self._paste)
-        url_row.addWidget(self.url_edit, 1)
-        url_row.addWidget(paste_btn)
-        composer.addLayout(url_row)
+        input_header.addWidget(paste_btn)
+        composer.addLayout(input_header)
 
-        mode_row = QHBoxLayout()
-        mode_row.setSpacing(8)
+        self.url_edit = LinkInput()
+        self.url_edit.setObjectName("urlInput")
+        self.url_edit.setPlaceholderText("https:// 링크를 붙여넣거나 이 창으로 끌어오세요.")
+        self.url_edit.setAccessibleName("다운로드할 링크")
+        self.url_edit.setAccessibleDescription("Enter로 다운로드, Shift+Enter로 줄바꿈")
+        self.url_edit.setTabChangesFocus(True)
+        self.url_edit.setAcceptDrops(False)
+        self.url_edit.setFixedHeight(68)
+        self.url_edit.textChanged.connect(self._on_url_changed)
+        self.url_edit.submitted.connect(self.enqueue)
+        self.url_edit.linksInserted.connect(self._schedule_auto_start)
+        self.clear_input_btn.clicked.connect(self.url_edit.clear)
+        self.clear_input_btn.clicked.connect(self.url_edit.setFocus)
+        heading.setBuddy(self.url_edit)
+        composer.addWidget(self.url_edit)
+
+        formats = QGridLayout()
+        formats.setHorizontalSpacing(16)
+        formats.setVerticalSpacing(4)
+        formats.setColumnStretch(0, 1)
+        formats.setColumnStretch(1, 1)
+        mode_lbl = QLabel("저장 형식")
+        mode_lbl.setObjectName("fieldLabel")
+        formats.addWidget(mode_lbl, 0, 0)
         segments = QFrame()
         segments.setObjectName("modeSwitch")
-        segments.setMinimumHeight(48)
         segment_layout = QHBoxLayout(segments)
-        segment_layout.setContentsMargins(4, 4, 4, 4)
-        segment_layout.setSpacing(4)
+        segment_layout.setContentsMargins(3, 3, 3, 3)
+        segment_layout.setSpacing(2)
         self.btn_video = QPushButton("영상 · MP4")
         self.btn_audio = QPushButton("음원")
         self.btn_video.setToolTip("소리가 포함된 MP4 영상")
@@ -514,72 +566,81 @@ class MainWindow(QMainWindow):
         for button in (self.btn_video, self.btn_audio):
             button.setObjectName("modeBtn")
             button.setCheckable(True)
-            button.setMinimumSize(76, 40)
-            segment_layout.addWidget(button)
+            button.setAutoExclusive(True)
+            button.setMinimumHeight(32)
+            segment_layout.addWidget(button, 1)
         self.btn_video.clicked.connect(lambda: self._set_mode("video"))
         self.btn_audio.clicked.connect(lambda: self._set_mode("audio"))
-        mode_row.addWidget(segments)
-        mode_row.addStretch()
+        mode_lbl.setBuddy(self.btn_video)
+        formats.addWidget(segments, 1, 0)
         self.quality_lbl = QLabel("화질")
-        self.quality_lbl.setObjectName("hint")
+        self.quality_lbl.setObjectName("fieldLabel")
         self.quality_combo = Dropdown()
         self.quality_combo.setAccessibleName("저장 화질 또는 음질")
-        self.quality_combo.setMinimumWidth(200)
-        self.quality_combo.setMinimumHeight(44)
+        self.quality_combo.setMinimumHeight(38)
         self.quality_lbl.setBuddy(self.quality_combo)
-        mode_row.addWidget(self.quality_lbl)
-        mode_row.addWidget(self.quality_combo)
-        composer.addLayout(mode_row)
+        formats.addWidget(self.quality_lbl, 0, 1)
+        formats.addWidget(self.quality_combo, 1, 1)
+        composer.addLayout(formats)
 
-        self.start_btn = QPushButton("다운로드")
-        self.start_btn.setObjectName("accentBtn")
-        self.start_btn.setMinimumHeight(46)
-        self.start_btn.clicked.connect(self.enqueue)
-        self.start_btn.setEnabled(False)
-        composer.addWidget(self.start_btn)
-        self.feedback_lbl = QLabel("여러 링크도 한 번에 붙여넣을 수 있어요.")
-        self.feedback_lbl.setObjectName("hint")
-        self.feedback_lbl.setWordWrap(True)
-        composer.addWidget(self.feedback_lbl)
-        lay.addWidget(card)
-
-        destination = QVBoxLayout()
-        destination.setSpacing(6)
         folder_row = QHBoxLayout()
         folder_lbl = QLabel("저장 위치")
-        folder_lbl.setObjectName("hint")
+        folder_lbl.setObjectName("fieldLabel")
         self.folder_edit = QLineEdit()
         self.folder_edit.setObjectName("folderPath")
         self.folder_edit.setReadOnly(True)
         self.folder_edit.setAccessibleName("저장 폴더 경로")
         self.folder_edit.textChanged.connect(self.folder_edit.setToolTip)
-        folder_btn = QPushButton("변경")
+        folder_lbl.setBuddy(self.folder_edit)
+        folder_btn = QPushButton("변경…")
+        folder_btn.setObjectName("textBtn")
+        folder_btn.setAccessibleName("저장 위치 변경")
         folder_btn.clicked.connect(self._pick_folder)
         folder_row.addWidget(folder_lbl)
         folder_row.addWidget(self.folder_edit, 1)
         folder_row.addWidget(folder_btn)
-        destination.addLayout(folder_row)
+        composer.addLayout(folder_row)
         self.options_hint = ElidedLabel()
         self.options_hint.setObjectName("hint")
-        destination.addWidget(self.options_hint)
-        lay.addLayout(destination)
+        composer.addWidget(self.options_hint)
+
+        divider = QFrame()
+        divider.setObjectName("divider")
+        divider.setFixedHeight(1)
+        composer.addWidget(divider)
+        actions = QHBoxLayout()
+        actions.setSpacing(12)
+        self.feedback_lbl = QLabel()
+        self.feedback_lbl.setObjectName("hint")
+        self.feedback_lbl.setWordWrap(True)
+        actions.addWidget(self.feedback_lbl, 1)
+        self.start_btn = QPushButton("다운로드")
+        self.start_btn.setObjectName("accentBtn")
+        self.start_btn.setMinimumSize(120, 40)
+        self.start_btn.clicked.connect(self.enqueue)
+        actions.addWidget(self.start_btn)
+        composer.addLayout(actions)
+        lay.addWidget(card)
 
         q_row = QHBoxLayout()
         queue_title = QLabel("다운로드 목록")
         queue_title.setObjectName("sectionTitle")
-        self.summary_lbl = ElidedLabel("아직 다운로드가 없어요")
+        queue_title.setMinimumHeight(30)
+        self.summary_lbl = ElidedLabel()
         self.summary_lbl.setObjectName("appSub")
         self.clear_btn = QPushButton("완료 항목 정리")
-        self.clear_btn.setObjectName("ghostBtn")
+        self.clear_btn.setObjectName("textBtn")
         self.clear_btn.setToolTip("완료·건너뜀·취소 항목만 목록에서 제거합니다. 파일은 삭제하지 않습니다.")
         self.clear_btn.clicked.connect(self._clear_finished)
         q_row.addWidget(queue_title)
         q_row.addWidget(self.summary_lbl, 1)
         q_row.addWidget(self.clear_btn)
-        lay.addLayout(q_row)
+        queue_layout = QVBoxLayout()
+        queue_layout.setSpacing(6)
+        queue_layout.addLayout(q_row)
 
         self.list = QListWidget()
-        self.list.setSpacing(6)
+        self.list.setSpacing(3)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
         self.list.setResizeMode(QListWidget.Adjust)
@@ -591,18 +652,10 @@ class MainWindow(QMainWindow):
         ep.setContentsMargins(16, 16, 16, 16)
         ep.setSpacing(8)
         ep.addStretch()
-        empty_icon = QLabel()
-        empty_icon.setObjectName("emptyMascot")
-        empty_icon.setFixedSize(80, 80)
-        empty_icon.setAlignment(Qt.AlignCenter)
-        mascot = QPixmap(_res("mascot.png")).scaled(160, 160, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        mascot.setDevicePixelRatio(2)
-        empty_icon.setPixmap(mascot)
-        ep.addWidget(empty_icon, 0, Qt.AlignHCenter)
-        empty_title = QLabel("좋아하는 순간을 담아보세요")
+        empty_title = QLabel("아직 다운로드가 없어요")
         empty_title.setObjectName("emptyTitle")
         empty_title.setAlignment(Qt.AlignCenter)
-        empty_txt = QLabel("링크를 붙여넣거나 여기로 끌어오세요.")
+        empty_txt = QLabel("다운로드를 시작하면 진행 상태와 저장 결과가 여기에 표시됩니다.")
         empty_txt.setObjectName("hint")
         empty_txt.setAlignment(Qt.AlignCenter)
         empty_txt.setWordWrap(True)
@@ -611,13 +664,9 @@ class MainWindow(QMainWindow):
         ep.addStretch()
         self.stack.addWidget(empty_page)
         self.stack.addWidget(self.list)
-        lay.addWidget(self.stack, 1)
+        queue_layout.addWidget(self.stack, 1)
+        lay.addLayout(queue_layout, 1)
 
-        key = "⌘" if sys.platform == "darwin" else "Ctrl"
-        hint = QLabel(f"{key}+V 붙여넣기  ·  Enter 다운로드  ·  {key}+L 링크 입력")
-        hint.setObjectName("appSub")
-        hint.setAlignment(Qt.AlignCenter)
-        lay.addWidget(hint)
         focus_shortcut = QShortcut(QKeySequence("Ctrl+L"), self)
         focus_shortcut.activated.connect(self.url_edit.setFocus)
         focus_shortcut.activated.connect(self.url_edit.selectAll)
@@ -627,24 +676,27 @@ class MainWindow(QMainWindow):
         self._build_settings()
         self.setStyleSheet(
             """
-            QWidget { color: #352E27; font-size: 13px; }
-            QMainWindow, #window, QDialog { background: #FBF8F4; }
+            QWidget { color: #302D29; font-size: 13px; }
+            QMainWindow, #window, QDialog { background: #F8F6F2; }
             QLabel { background: transparent; }
-            #appTitle { color: #48372B; font-size: 28px; font-weight: 700; letter-spacing: -1px; }
-            #brandMark { background: #F5EBD8; border-radius: 20px; }
-            #sectionTitle, #emptyTitle { font-size: 16px; font-weight: 600; }
-            #appSub, #hint, #statusLbl { color: #736F66; font-size: 12px; }
+            #appTitle { color: #3E3026; font-size: 25px; font-weight: 700; }
+            #brandMark { background: #F8E8C9; border-radius: 14px; }
+            #sectionTitle { font-size: 16px; font-weight: 700; }
+            #fieldLabel { color: #5E554B; font-size: 12px; font-weight: 600; }
+            #appSub, #hint, #statusLbl { color: #6B655E; font-size: 12px; }
             #downloadCard, #jobRow {
-                background: #FFFFFF; border: 1px solid #E9E2D9; border-radius: 18px;
+                background: #FFFFFF; border: 1px solid #E1DCD4; border-radius: 14px;
             }
-            QLineEdit, QComboBox {
-                background: #FFFFFF; border: 1px solid #DDD5CA; border-radius: 11px;
-                padding: 9px 10px; selection-background-color: #F6D7C0;
-                selection-color: #282620;
+            #divider { background: #ECE7E0; }
+            QLineEdit, QComboBox, QPlainTextEdit {
+                background: #FFFFFF; border: 1px solid #D7D0C6; border-radius: 8px;
+                padding: 7px 10px; selection-background-color: #F6D7C0;
+                selection-color: #282620; placeholder-text-color: #756F68;
             }
-            QLineEdit:focus, QComboBox:focus { border: 1px solid #B84E23; }
-            #urlInput { background: #FCFAF7; font-size: 14px; }
-            #folderPath { background: transparent; border: none; color: #736F66; padding: 6px; }
+            QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus { border-color: #A94720; }
+            #urlInput { background: #FFFEFC; font-size: 14px; }
+            #folderPath { background: transparent; border: 1px solid transparent; color: #5E554B; padding: 4px; }
+            #folderPath:focus { border-color: #A94720; }
             QComboBox { padding-right: 26px; }
             QComboBox::drop-down { border: none; width: 24px; }
             QComboBox::down-arrow { image: none; }
@@ -653,37 +705,37 @@ class MainWindow(QMainWindow):
                 selection-background-color: #F6E9DD; selection-color: #282620;
             }
             QPushButton {
-                background: #FFFFFF; border: 1px solid #DDD5CA; border-radius: 11px;
-                padding: 8px 14px; font-weight: 500;
+                background: #FFFFFF; border: 1px solid #D7D0C6; border-radius: 8px;
+                padding: 6px 12px; font-weight: 500;
             }
             QPushButton:hover { background: #F1F0EB; border-color: #AAA59B; }
             QPushButton:pressed { background: #E8E5DE; }
             QPushButton:focus { border: 1px solid #B84E23; }
             QPushButton:disabled { color: #938E84; border-color: #E4E2DC; background: #F1F0EC; }
-            #pasteBtn { color: #805638; background: #F7EFE5; border-color: #EADCCD; }
-            #pasteBtn:hover { background: #F0E2D1; border-color: #D6BFA6; }
+            #pasteBtn { color: #874320; background: #FAEFE4; border-color: #EDDBC9; }
+            #pasteBtn:hover { background: #F4E4D3; border-color: #CCAF92; }
             #pasteBtn:focus { border-color: #B84E23; }
-            #modeSwitch { background: #F5F0E9; border-radius: 13px; }
-            #modeBtn { background: transparent; border-color: transparent; color: #736F66; }
-            #modeBtn:checked { color: #983F1C; background: #FFFFFF; border-color: #E2D1C1; font-weight: 600; }
+            #modeSwitch { background: #F1EEE9; border-radius: 10px; }
+            #modeBtn { background: transparent; border-color: transparent; color: #625B54; padding: 4px 8px; }
+            #modeBtn:checked { color: #813718; background: #FFFFFF; border-color: #D9C8B8; font-weight: 600; }
             #modeBtn:focus { border-color: #B84E23; }
-            #accentBtn { background: #B84E23; color: #FFFFFF; border-color: #B84E23; font-weight: 600; }
+            #accentBtn { background: #A94720; color: #FFFFFF; border-color: #A94720; font-weight: 600; }
             #accentBtn:hover { background: #9E401C; border-color: #9E401C; }
             #accentBtn:pressed { background: #833316; }
             #accentBtn:focus { border: 2px solid #713015; }
             #accentBtn:disabled { background: #F4E7DD; border-color: #F4E7DD; color: #9B735B; }
-            #ghostBtn { background: transparent; border-color: transparent; color: #736F66; }
-            #ghostBtn:hover, #ghostBtn:focus { background: #EBE9E3; border-color: #D8D5CE; }
-            #ghostBtn:disabled { color: #A9A499; }
+            #textBtn { background: transparent; border-color: transparent; color: #715038; }
+            #textBtn:hover, #textBtn:focus { background: #F4ECE2; border-color: #DBC7B3; }
+            #textBtn:disabled { color: #8C867F; }
             QListWidget { background: transparent; border: none; outline: none; }
             QListWidget::item { border: none; }
             QListWidget::item:selected { background: #F6E9DD; border-radius: 14px; }
-            #emptyPage { background: #F5EFE5; border: 1px solid #EBE1D2; border-radius: 20px; }
-            #emptyTitle { color: #64513F; }
+            #emptyPage { background: #F3F0EA; border: 1px dashed #CEC5B9; border-radius: 14px; }
+            #emptyTitle { color: #574B3F; font-size: 15px; font-weight: 600; }
             #jobTitle { font-weight: 600; }
-            #mediaBadge { color: #8D6546; background: #F6EDE2; border-radius: 8px; font-size: 11px; font-weight: 600; }
-            QProgressBar { border: none; border-radius: 3px; background: #EEECE6; }
-            QProgressBar::chunk { border-radius: 3px; background: #B84E23; }
+            #mediaBadge { color: #775035; background: #F8EDDF; border-radius: 9px; font-size: 11px; font-weight: 700; }
+            QProgressBar { border: none; border-radius: 2px; background: #EEEAE4; }
+            QProgressBar::chunk { border-radius: 2px; background: #A94720; }
             QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; border: none; }
             QScrollBar:vertical { background: transparent; width: 10px; margin: 4px 1px; }
             QScrollBar::handle:vertical { background: #C9C3B9; border-radius: 4px; min-height: 32px; }
@@ -702,7 +754,6 @@ class MainWindow(QMainWindow):
             QToolTip { background: #282620; color: #FFFFFF; border: none; padding: 8px; }
             """
         )
-        self.setWindowIcon(QIcon(_res("icon.png")))
         self._set_mode(self.settings.value("mode", "video"))
 
     def _build_settings(self) -> None:
@@ -732,8 +783,8 @@ class MainWindow(QMainWindow):
             return column
 
         download = page("다운로드")
-        self.auto_chk = OptionCheckBox("붙여넣은 링크 자동 다운로드")
-        self.auto_chk.setToolTip("켜면 링크를 붙여넣고 0.7초 후 현재 설정으로 시작합니다.")
+        self.auto_chk = OptionCheckBox("붙여넣거나 끌어온 링크 자동 다운로드")
+        self.auto_chk.setToolTip("켜면 링크를 추가한 뒤 0.7초 후 시작합니다. 직접 입력할 때는 시작하지 않습니다.")
         self.auto_chk.toggled.connect(lambda _: self._auto_timer.stop())
         self.playlist_chk = OptionCheckBox("재생목록 링크는 항상 전체 다운로드")
         self.subs_chk = OptionCheckBox("자막도 저장 (한국어 / 영어 .srt)")
@@ -876,13 +927,6 @@ class MainWindow(QMainWindow):
         self.dpi_chk.setChecked(self.settings.value("dpi_bypass", False, type=bool))
         self._update_bypass_controls()
 
-    def _restore_combo(self, key: str, default: str) -> None:
-        want = self.settings.value(key, default)
-        for i in range(self.quality_combo.count()):
-            if self.quality_combo.itemData(i) == want:
-                self.quality_combo.setCurrentIndex(i)
-                return
-
     def _save_settings(self) -> None:
         self.settings.setValue("outdir", self.folder_edit.text())
         self.settings.setValue("mode", self._mode)
@@ -906,23 +950,22 @@ class MainWindow(QMainWindow):
     # ----- actions -----
 
     def _set_mode(self, mode: str) -> None:
-        # persist current combo selection under the old mode first
-        if hasattr(self, "quality_combo"):
+        if self.quality_combo.count():
+            if mode == self._mode:
+                return
             old_key = "vquality" if self._mode == "video" else "aquality"
-            if self.quality_combo.count():
-                self.settings.setValue(old_key, self.quality_combo.currentData())
+            self.settings.setValue(old_key, self.quality_combo.currentData())
         self._mode = mode
         self.btn_video.setChecked(mode == "video")
         self.btn_audio.setChecked(mode == "audio")
         self.quality_lbl.setText("화질" if mode == "video" else "음질")
         items = VIDEO_QUALITIES if mode == "video" else AUDIO_QUALITIES
-        self.quality_combo.blockSignals(True)
         self.quality_combo.clear()
         for label, q in items:
             self.quality_combo.addItem(label, q)
-        self.quality_combo.blockSignals(False)
-        self._restore_combo("vquality" if mode == "video" else "aquality",
-                            "best" if mode == "video" else "mp3:0")
+        key = "vquality" if mode == "video" else "aquality"
+        index = self.quality_combo.findData(self.settings.value(key, items[0][1]))
+        self.quality_combo.setCurrentIndex(max(0, index))
 
     def _show_settings(self) -> None:
         self._auto_timer.stop()
@@ -932,7 +975,7 @@ class MainWindow(QMainWindow):
     def _settings_finished(self) -> None:
         self._save_settings()
         self._update_options_hint()
-        self._on_url_changed(self.url_edit.text())
+        self._on_url_changed()
         self.url_edit.setFocus()
 
     def _update_bypass_controls(self) -> None:
@@ -952,7 +995,7 @@ class MainWindow(QMainWindow):
     def _restart_admin(self) -> None:
         if sys.platform != "win32" or is_admin():
             return
-        if any(row.status in ("wait", "extract", "downloading", "postprocess") for _, row in self._rows.values()):
+        if any(row.status in ACTIVE_STATES for _, row in self._rows.values()):
             QMessageBox.information(self, "작업 진행 중", "다운로드가 끝나거나 취소된 뒤 다시 열어 주세요.")
             return
         import ctypes
@@ -1006,38 +1049,33 @@ class MainWindow(QMainWindow):
         elif self.proxy_edit.text():
             options.append("프록시 사용")
         self.options_hint.setText(" · ".join(options))
-        self.options_hint.setToolTip(self.options_hint._full)
         self.options_hint.setVisible(bool(options))
 
     def _paste(self) -> None:
-        text = QApplication.clipboard().text().strip()
-        if not text:
-            self.feedback_lbl.setText("클립보드가 비어 있어요. 먼저 링크를 복사해 주세요.")
-            return
-        self.url_edit.setText(text)
-        self.url_edit.setFocus()
+        if not self.url_edit.append_links(_mime_text(QApplication.clipboard().mimeData())):
+            self.feedback_lbl.setText("복사한 링크가 없어요. http:// 또는 https:// 링크를 복사하세요.")
+            self.url_edit.setFocus()
 
-    def _on_url_changed(self, text: str) -> None:
-        urls = URL_RE.findall(text)
-        self.start_btn.setEnabled(bool(urls))
-        self.start_btn.setText(f"{len(urls)}개 다운로드" if len(urls) > 1 else "다운로드")
-        if urls:
-            message = f"링크 {len(urls)}개 준비됨 · 형식과 화질을 확인한 뒤 시작하세요."
-        elif text.strip():
-            message = "http:// 또는 https://로 시작하는 링크를 입력해 주세요."
-        else:
-            message = "여러 링크도 한 번에 붙여넣을 수 있어요."
-        prev = getattr(self, "_prev_url_len", 0)
-        self._prev_url_len = len(text)
+    def _on_url_changed(self) -> None:
         self._auto_timer.stop()
-        if self.auto_chk.isChecked() and len(text) - prev >= 10 and urls:
-            self._auto_timer.start()
-            message = "자동 다운로드를 시작합니다…"
+        text = self.url_edit.toPlainText()
+        self._input_urls = tuple(dict.fromkeys(_links_in(text)))
+        count = len(self._input_urls)
+        self.clear_input_btn.setVisible(bool(text))
+        self.start_btn.setEnabled(count > 0)
+        self.start_btn.setText(f"{count}개 다운로드" if count > 1 else "다운로드")
+        if count:
+            message = "Enter로 시작 · Shift+Enter로 줄바꿈"
+        elif text.strip():
+            message = "http:// 또는 https://로 시작하는 링크를 입력하세요."
+        else:
+            message = "여러 링크는 공백이나 줄바꿈으로 구분하세요."
         self.feedback_lbl.setText(message)
 
-    def _auto_enqueue(self) -> None:
-        if self.auto_chk.isChecked() and self.url_edit.text().strip():
-            self.enqueue()
+    def _schedule_auto_start(self) -> None:
+        if self.auto_chk.isChecked() and self._input_urls:
+            self._auto_timer.start()
+            self.feedback_lbl.setText("잠시 후 다운로드를 시작합니다…")
 
     def _pick_folder(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "저장 폴더 선택", self.folder_edit.text())
@@ -1053,47 +1091,44 @@ class MainWindow(QMainWindow):
 
     def enqueue(self) -> None:
         self._auto_timer.stop()
-        urls = URL_RE.findall(self.url_edit.text().strip())
-        if not urls:
+        if not self._input_urls:
             self.feedback_lbl.setText("다운로드할 링크를 먼저 입력해 주세요.")
             self.url_edit.setFocus()
             return
-        playlist_cache = {}
-        added = 0
-        duplicates = 0
-        remaining = []
-        for url in urls:
-            if self._url_active(url):
-                duplicates += 1
-            elif self._enqueue_url(url, playlist_cache):
-                added += 1
-            else:
-                remaining.append(url)
-        self.url_edit.setText(" ".join(remaining or (urls if duplicates and not added else [])))
-        self._auto_timer.stop()
-        if remaining:
-            self.feedback_lbl.setText("저장 폴더를 만들 수 없어요. 저장 위치를 변경한 뒤 다시 시작해 주세요.")
-        else:
-            parts = [f"{added}개를 다운로드 목록에 추가했어요."] if added else []
-            if duplicates:
-                parts.append(f"같은 링크·형식의 작업 {duplicates}개가 이미 진행 중이에요. 해당 항목으로 이동했어요.")
-            self.feedback_lbl.setText(" ".join(parts))
+        self._queue_links(self._input_urls, from_editor=True)
         self._save_settings()
         self.url_edit.setFocus()
 
-    def _enqueue_url(self, url: str, playlist_cache: dict | None = None) -> bool:
-        """Queue a URL using the currently selected download options."""
-        if self._url_active(url):
-            self.feedback_lbl.setText("같은 링크·형식으로 이미 다운로드 중이에요. 다른 형식은 바로 받을 수 있어요.")
-            return False
+    def _queue_links(self, urls: tuple[str, ...], *, from_editor: bool = False) -> None:
+        active = []
+        added = 0
         outdir = self.folder_edit.text().strip()
-        try:
-            os.makedirs(outdir, exist_ok=True)
-        except OSError:
-            self.feedback_lbl.setText("저장 폴더를 만들 수 없어요. 저장 위치를 변경해 주세요.")
-            return False
+        for url in urls:
+            if self._url_active(url):
+                active.append(url)
+                continue
+            if not added:
+                try:
+                    os.makedirs(outdir, exist_ok=True)
+                except OSError:
+                    self.feedback_lbl.setText("저장 폴더를 만들 수 없어요. 저장 위치를 변경한 뒤 다시 시작하세요.")
+                    return
+            self._add_row(self._make_job(url, outdir))
+            added += 1
+        if added:
+            if from_editor:
+                self.url_edit.setPlainText("\n".join(active))
+            self._update_summary()
+            if not active:
+                self.list.scrollToBottom()
+        parts = [f"{added}개를 목록에 추가했어요."] if added else []
+        if active:
+            parts.append(f"이미 진행 중인 링크 {len(active)}개는 추가하지 않았어요.")
+        self.feedback_lbl.setText(" ".join(parts))
+
+    def _make_job(self, url: str, outdir: str) -> DownloadJob:
         codec_q = self._job_quality()
-        job = DownloadJob(
+        return DownloadJob(
             url=url,
             mode=self._mode,
             outdir=outdir,
@@ -1103,7 +1138,7 @@ class MainWindow(QMainWindow):
                 browser=self.browser_combo.currentData(),
                 cookie_file=self.cookie_file_edit.text().strip() or None,
             ),
-            playlist=self._resolve_playlist(url, playlist_cache),
+            playlist=self._resolve_playlist(url),
             proxy=None if self.dpi_chk.isChecked() else self.proxy_edit.text().strip() or None,
             dpi_bypass=self.dpi_chk.isChecked(),
             auto_proxy=self.autoproxy_chk.isChecked() and not self.dpi_chk.isChecked(),
@@ -1112,8 +1147,6 @@ class MainWindow(QMainWindow):
             subtitles=self.subs_chk.isChecked(),
             dedup=self.dedup_chk.isChecked(),
         )
-        self._add_row(job)
-        return True
 
     def _job_quality(self):
         """Combo data 'codec:q' for audio → (q, codec); video → (q, 'mp3')."""
@@ -1121,11 +1154,7 @@ class MainWindow(QMainWindow):
         if self._mode == "audio" and ":" in data:
             codec, q = data.split(":", 1)
             return q, codec
-        if self._mode == "audio":
-            return data, "mp3"  # legacy setting without codec prefix
         return data, "mp3"
-
-    # ----- helpers for new features -----
 
     def _parse_section(self) -> "tuple | None":
         """Parse 'H:MM:SS'/'MM:SS'/'SS' fields into (start, end) seconds."""
@@ -1159,29 +1188,23 @@ class MainWindow(QMainWindow):
         if text == self._last_clip or not text:
             return
         self._last_clip = text
-        if URL_RE.fullmatch(text):
-            self._enqueue_url(text)
+        if next(_links_in(text), None) == text:
+            self._queue_links((text,))
 
     def _notify_done(self, title: str) -> None:
         """OS toast when a job finishes; falls back to taskbar flash."""
-        from PySide6.QtWidgets import QSystemTrayIcon
-
         if self._tray.isSystemTrayAvailable():
             self._tray.showMessage(
                 "Dawn — 다운로드 완료", title, QSystemTrayIcon.Information, 4000
             )
         else:
             QApplication.alert(self, 0)
-        self._update_summary()
 
-
-    def _resolve_playlist(self, url: str, cache: dict | None = None) -> bool:
+    def _resolve_playlist(self, url: str) -> bool:
         if not is_playlist_url(url):
             return False
         if self.playlist_chk.isChecked():
             return True
-        if cache is not None and url in cache:
-            return cache[url]
         box = QMessageBox(self)
         box.setWindowTitle("재생목록 감지")
         box.setText("이 링크는 재생목록을 포함하고 있습니다.")
@@ -1190,10 +1213,7 @@ class MainWindow(QMainWindow):
         box.addButton("이 영상만", QMessageBox.RejectRole)
         box.setDefaultButton(all_btn)
         box.exec()
-        result = box.clickedButton() is all_btn
-        if cache is not None:
-            cache[url] = result
-        return result
+        return box.clickedButton() is all_btn
 
     def _url_active(self, url: str, job: DownloadJob | None = None) -> bool:
         mode = job.mode if job else self._mode
@@ -1201,8 +1221,8 @@ class MainWindow(QMainWindow):
         outdir = os.path.normcase(os.path.realpath(job.outdir if job else self.folder_edit.text().strip()))
         for item, row in self._rows.values():
             if (
-                row.url == url
-                and row.status in ("wait", "extract", "downloading", "postprocess")
+                row.job.url == url
+                and row.status in ACTIVE_STATES
                 and row.job.mode == mode
                 and (mode == "video" or row.job.audio_codec == codec)
                 and os.path.normcase(os.path.realpath(row.job.outdir)) == outdir
@@ -1214,56 +1234,33 @@ class MainWindow(QMainWindow):
 
     def _clear_finished(self) -> None:
         for job_id, (item, row) in list(self._rows.items()):
-            if row.status in ("done", "cancelled", "skipped"):
+            if row.status in CLEARABLE_STATES:
                 self.list.takeItem(self.list.row(item))
                 del self._rows[job_id]
         self._update_summary()
 
     def _update_summary(self) -> None:
-        n_run = sum(
-            1
-            for _i, r in self._rows.values()
-            if r.status in ("wait", "extract", "downloading", "postprocess")
-        )
-        n_done = sum(1 for _i, r in self._rows.values() if r.status == "done")
-        n_fail = sum(1 for _i, r in self._rows.values() if r.status == "error")
-        if not self._rows:
-            self.summary_lbl.setText("아직 다운로드가 없어요")
-        else:
-            bits = [f"진행 {n_run}", f"완료 {n_done}"]
-            if n_fail:
-                bits.append(f"실패 {n_fail}")
-            n_cancelled = sum(1 for _i, r in self._rows.values() if r.status == "cancelled")
-            if n_cancelled:
-                bits.append(f"취소 {n_cancelled}")
-            n_skipped = sum(1 for _i, r in self._rows.values() if r.status == "skipped")
-            if n_skipped:
-                bits.append(f"건너뜀 {n_skipped}")
-            self.summary_lbl.setText(" · ".join(bits))
-        self.summary_lbl.setToolTip(self.summary_lbl._full)
-        self.stack.setCurrentIndex(0 if not self._rows else 1)
-        self.clear_btn.setEnabled(any(r.status in ("done", "cancelled", "skipped") for _i, r in self._rows.values()))
+        counts = Counter(row.status for _, row in self._rows.values())
+        groups = (("진행", sum(counts[state] for state in ACTIVE_STATES)), ("완료", counts["done"]),
+                  ("실패", counts["error"]), ("취소", counts["cancelled"]), ("건너뜀", counts["skipped"]))
+        self.summary_lbl.setText(" · ".join(f"{label} {n}" for label, n in groups if n))
+        self.stack.setCurrentIndex(1 if counts else 0)
+        self.clear_btn.setVisible(bool(counts))
+        self.clear_btn.setEnabled(any(counts[state] for state in CLEARABLE_STATES))
 
     def _add_row(self, job: DownloadJob) -> None:
         job_id = self._next_id
         self._next_id += 1
-        row = JobRow(job.url, job.mode)
-        row.outdir = job.outdir
-        row.job = job
-        row.output_format = job.output_format.upper()
-        row.icon.setText(row.output_format)
-        row.set_state("wait")
+        row = JobRow(job)
         item = QListWidgetItem()
         self.list.addItem(item)
         self.list.setItemWidget(item, row)
         row.ensurePolished()
         item.setSizeHint(QSize(0, row.sizeHint().height()))
-        self.list.scrollToBottom()
         row.cancelRequested.connect(lambda jid=job_id: self._cancel(jid))
         row.retryRequested.connect(lambda jid=job_id: self._retry(jid))
         self._rows[job_id] = (item, row)
         self.worker.add(job_id, job)
-        self._update_summary()
 
     def _retry(self, job_id: int) -> None:
         pair = self._rows.get(job_id)
@@ -1275,7 +1272,7 @@ class MainWindow(QMainWindow):
             return
         if row.status == "skipped":
             row.job = replace(row.job, dedup=False)
-        row.reset_for_retry()
+        row.set_state("wait")
         self.worker.add(job_id, row.job)
         self._update_summary()
 
@@ -1288,23 +1285,17 @@ class MainWindow(QMainWindow):
 
     def _open_row_folder(self, item: QListWidgetItem) -> None:
         row = self.list.itemWidget(item)
-        if isinstance(row, JobRow) and row.outdir:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(row.outdir))
+        if isinstance(row, JobRow):
+            row._open_folder()
 
     # ----- drag & drop -----
 
     def dragEnterEvent(self, e) -> None:
-        text = e.mimeData().text() or " ".join(u.toString() for u in e.mimeData().urls())
-        if URL_RE.search(text):
+        if next(_links_in(_mime_text(e.mimeData())), None):
             e.acceptProposedAction()
 
     def dropEvent(self, e) -> None:
-        text = e.mimeData().text() or " ".join(u.toString() for u in e.mimeData().urls())
-        urls = URL_RE.findall(text)
-        if urls:
-            existing = self.url_edit.text().strip()
-            self.url_edit.setText(" ".join(filter(None, [existing, *urls])))
-            self.url_edit.setFocus()
+        if self.url_edit.append_links(_mime_text(e.mimeData())):
             e.acceptProposedAction()
 
     @Slot(int, dict)
@@ -1330,19 +1321,14 @@ class MainWindow(QMainWindow):
                 self._set_thumb(row, thumb)
         elif ev == "pp":
             row.set_state("postprocess")
-        elif ev == "done":
-            row.set_state("done")
-            self._notify_done(row.title.text())
-            self._update_summary()
-        elif ev == "skipped":
-            row.set_state("skipped", d.get("message") or "")
-            self._update_summary()
-        elif ev == "cancelled":
-            row.set_state("cancelled")
-            self._update_summary()
-        elif ev == "error":
-            row.set_state("error", d.get("message") or "다운로드하지 못했어요. 다시 시도해 주세요.")
-            row.setToolTip(d.get("message") or "")
+        elif ev in ("done", "skipped", "cancelled", "error"):
+            detail = d.get("message") or ""
+            if ev == "error":
+                detail = detail or "다운로드하지 못했어요. 다시 시도해 주세요."
+                row.setToolTip(detail)
+            row.set_state(ev, detail)
+            if ev == "done":
+                self._notify_done(row.title.text())
             self._update_summary()
         elif ev == "warn":
             row.setToolTip(d.get("message") or "")
@@ -1358,8 +1344,6 @@ class MainWindow(QMainWindow):
         pm = pm.scaled(64, 64, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         pm.setDevicePixelRatio(2)
         row.icon.setPixmap(pm)
-
-
 
     # ----- lifecycle -----
 
@@ -1377,23 +1361,7 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setOrganizationName("Dawn")
-    from PySide6.QtGui import QFont
-
-    # Platform-native UI font + emoji-capable fallbacks (offscreen/minimal
-    # systems render emoji as boxes without these)
-    families = {
-        "darwin": ["SF Pro Text", "Apple SD Gothic Neo", "Helvetica Neue",
-                   "Apple Color Emoji", "Arial"],
-        "win32": ["Malgun Gothic", "Segoe UI", "Microsoft YaHei",
-                  "Segoe UI Emoji", "Arial"],
-    }.get(sys.platform, ["Noto Sans", "DejaVu Sans", "Noto Color Emoji"])
-    f = QFont()
-    f.setFamilies(families)
-    f.setPointSize(10)
-    app.setFont(f)
-    icon_path = _res("icon.png")
-    if os.path.exists(icon_path):
-        app.setWindowIcon(QIcon(icon_path))
+    app.setWindowIcon(QIcon(_res("icon.png")))
     w = MainWindow()
     w.show()
     return app.exec()
