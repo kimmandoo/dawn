@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 64 64">
+  <title>Dawn</title>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#315BE8"/>
+  <g fill="none" stroke="#FFF" stroke-width="4" stroke-linecap="round">
+    <path d="M32 11.5v3.5 M14.5 18l2.5 2.5 M49.5 18L47 20.5"/>
+  </g>
+  <g fill="#FFF">
+    <path d="M18 34a14 14 0 0 1 28 0Z"/>
+    <path d="M11 36h8.5l5.25 6h14.5l5.25-6H53v7a8 8 0 0 1-8 8H19a8 8 0 0 1-8-8Z"/>
+  </g>
+</svg>

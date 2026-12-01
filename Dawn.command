@@ -1,6 +1,9 @@
 #!/bin/bash
 # Dawn — 더블클릭 실행 (macOS). 첫 실행 시 환경 자동 설치.
 cd "$(dirname "$0")" || exit 1
+if [ -d "dist/Dawn.app" ]; then
+  exec open "dist/Dawn.app"
+fi
 PY=./.venv/bin/python
 
 if [ ! -x "$PY" ]; then
@@ -21,9 +24,4 @@ if ! command -v deno >/dev/null 2>&1; then
   fi
 fi
 
-# 이미 빌드된 앱이 있으면 그걸 실행
-if [ -d "dist/Dawn.app" ]; then
-  open "dist/Dawn.app"
-else
-  "$PY" main.py
-fi
+exec "$PY" main.py

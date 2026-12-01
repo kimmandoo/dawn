@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Install pinned native censorship-bypass engines for a Dawn build.
+"""Install pinned SpoofDPI for a macOS/Linux Dawn build.
 
 Run: python scripts/fetch_bypass.py
-Windows x64 uses GoodbyeDPI; macOS/Linux use SpoofDPI. Only allowlisted engine
-files and licenses are installed. Importing this module has no side effects.
+Only the executable and license are installed. Importing has no side effects.
 """
 
 import hashlib
@@ -11,13 +10,11 @@ import os
 from pathlib import Path
 import platform
 import shutil
-import stat
 import sys
 import tarfile
 import tempfile
 import urllib.error
 import urllib.request
-import zipfile
 
 
 VERSION = "1.5.5"
@@ -31,26 +28,6 @@ ARCHIVE_SHA256 = {
     ("linux", "arm64"): "b8b389314c5906247a6ab209a81599c27a4766c400ba30af7de29fd1becd5c24",
     ("linux", "x86_64"): "654f54219f2ec099d4bd0ebbc99d907450efe7f08b45c51d8bd079671c8585fa",
 }
-
-GOODBYEDPI_VERSION = "0.2.2"
-GOODBYEDPI_URL = (
-    "https://github.com/ValdikSS/GoodbyeDPI/releases/download/0.2.2/goodbyedpi-0.2.2.zip"
-)
-# SHA256 of the official release archive retrieved over HTTPS. Unlike SpoofDPI,
-# this old release has no publisher checksum and its GitHub asset digest is null:
-# https://api.github.com/repos/ValdikSS/GoodbyeDPI/releases/tags/0.2.2
-# Pinning here prevents trusting a checksum supplied by a future download.
-GOODBYEDPI_SHA256 = "00a2f8b99cd817f8c7fc4c449033015f039d18af213de78cb66bf202277c0628"
-GOODBYEDPI_FILES = (
-    "licenses/LICENSE-getline.txt",
-    "licenses/LICENSE-goodbyedpi.txt",
-    "licenses/LICENSE-uthash.txt",
-    "licenses/LICENSE-windivert.txt",
-    "x86_64/WinDivert.dll",
-    "x86_64/WinDivert64.sys",
-    "x86_64/goodbyedpi.exe",
-)
-
 
 def release_asset() -> tuple[str, str]:
     machine = platform.machine().lower()
@@ -130,62 +107,10 @@ def install_spoofdpi() -> Path:
     return destination / "spoofdpi"
 
 
-def install_goodbyedpi() -> Path:
-    machine = platform.machine().lower()
-    if machine not in ("amd64", "x86_64"):
-        raise RuntimeError(
-            f"GoodbyeDPI is packaged only for Windows x64, not {machine}; "
-            "build on an x64 Windows machine."
-        )
-    vendor = Path(__file__).resolve().parents[1] / "vendor"
-    destination = vendor / "goodbyedpi"
-    for directory in (vendor, destination, destination / "licenses", destination / "x86_64"):
-        if directory.is_symlink():
-            raise RuntimeError(f"Refusing to install into symlink: {directory}")
-        directory.mkdir(exist_ok=True)
-
-    with tempfile.TemporaryDirectory(prefix=".goodbyedpi-", dir=vendor) as temporary:
-        staging = Path(temporary)
-        archive_path = staging / "goodbyedpi.zip"
-        download(GOODBYEDPI_URL, archive_path, GOODBYEDPI_SHA256)
-        prefix = f"goodbyedpi-{GOODBYEDPI_VERSION}/"
-        wanted = {prefix + name: name for name in GOODBYEDPI_FILES}
-        found = set()
-        with zipfile.ZipFile(archive_path) as archive:
-            for member in archive.infolist():
-                if member.filename not in wanted:
-                    continue
-                mode = member.external_attr >> 16
-                if member.filename in found or not stat.S_ISREG(mode) or member.is_dir():
-                    raise RuntimeError(f"Invalid or duplicate archive member: {member.filename}")
-                if not member.file_size:
-                    raise RuntimeError(f"Empty archive member: {member.filename}")
-                found.add(member.filename)
-                output = staging / wanted[member.filename]
-                output.parent.mkdir(exist_ok=True)
-                with archive.open(member) as source, output.open("xb") as target:
-                    shutil.copyfileobj(source, target)
-                if output.stat().st_size != member.file_size:
-                    raise RuntimeError(f"Incomplete archive member: {member.filename}")
-        if found != wanted.keys():
-            raise RuntimeError(f"Archive is missing required files: {sorted(wanted.keys() - found)}")
-
-        # The fixed allowlist publishes the executable last; scripts and service
-        # installers from the archive are intentionally never extracted or run.
-        for name in GOODBYEDPI_FILES:
-            os.replace(staging / name, destination / name)
-    print(f"Installed GoodbyeDPI v{GOODBYEDPI_VERSION}, WinDivert and licenses in {destination}")
-    print(f"Verified archive SHA256: {GOODBYEDPI_SHA256}")
-    return destination / "x86_64" / "goodbyedpi.exe"
-
-
 def main() -> int:
     try:
-        if sys.platform == "win32":
-            install_goodbyedpi()
-        else:
-            install_spoofdpi()
-    except (OSError, RuntimeError, tarfile.TarError, zipfile.BadZipFile, urllib.error.URLError) as error:
+        install_spoofdpi()
+    except (OSError, RuntimeError, tarfile.TarError, urllib.error.URLError) as error:
         print(f"Bypass engine installation failed: {error}", file=sys.stderr)
         return 1
     return 0

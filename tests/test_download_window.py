@@ -12,7 +12,7 @@ import wave
 from PySide6.QtCore import QLibraryInfo, QMimeData, QSettings, Qt, QUrl, QVersionNumber
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QKeySequence
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
 
 from dawn.app import MainWindow
 
@@ -89,8 +89,137 @@ class DownloadWindowTest(unittest.TestCase):
         self.assertEqual(editor.toPlainText(), second)
         self.assertEqual(w.list.count(), 0)
 
+    def test_compact_navigation_keeps_draft_and_keyboard_access(self):
+        w = self.window
+        w.resize(460, 530)
+        self.app.processEvents()
+        draft = "https://example.org/draft"
+        w.url_edit.setPlainText(draft)
+        w.btn_audio.click()
+        self.assertTrue(w.compose_panel.isVisible())
+        QTest.keySequence(w, QKeySequence(QKeySequence.StandardKey.Find))
+        self.assertTrue(w.search_edit.hasFocus())
+        self.assertFalse(w.compose_panel.isVisible())
+        QTest.keyClicks(w.search_edit, "unmatched")
+        self.assertTrue(w.reset_btn.isVisible())
+        QTest.keySequence(w, QKeySequence("Ctrl+L"))
+        self.assertTrue(w.url_edit.hasFocus())
+        self.assertEqual(w.url_edit.toPlainText(), draft)
+        self.assertTrue(w.btn_audio.isChecked())
+        w.resize(960, 600)
+        self.app.processEvents()
+        self.assertTrue(w.compose_panel.isVisible() and w.queue_panel.isVisible())
+        self.assertEqual(w.search_edit.text(), "unmatched")
+
+    def test_removed_dpi_never_resumes_unattended_downloads(self):
+        settings = QSettings(str(self.root / "upgrade.ini"), QSettings.IniFormat)
+        for key in ("dpi_bypass", "clip_watch", "auto_start"):
+            settings.setValue(key, True)
+        settings.setValue("proxy", "http://localhost:8080")
+        with patch("dawn.app.QSettings", return_value=settings), patch("dawn.app.bypass_supported", return_value=False):
+            upgraded = MainWindow()
+        self.addCleanup(upgraded.close)
+        self.assertFalse(upgraded.auto_chk.isChecked() or upgraded.clip_chk.isChecked())
+        self.assertFalse(upgraded._clip_timer.isActive())
+        self.assertFalse(settings.contains("dpi_bypass"))
+        self.assertIn("프록시", upgraded.feedback_lbl.text())
+        self.assertTrue(upgraded.proxy_edit.isEnabled())
+        self.assertEqual(upgraded.proxy_edit.text(), "http://localhost:8080")
+
+    def test_management_only_affects_visible_selected_eligible_jobs(self):
+        w = self.window
+        w.resize(460, 530)
+        names = ("show/active", "show/finishing", "show/done", "show/skipped",
+                 "show/cancelled", "show/failed", "other/active", "other/failed")
+        with patch.object(w.worker, "add") as submit, patch.object(w.worker, "cancel") as cancel:
+            w.url_edit.setPlainText("\n".join(f"https://example.org/{name}" for name in names))
+            w.start_btn.click()
+            kept = self.root / "downloads" / "kept.mp4"
+            kept.write_bytes(b"saved media")
+            rows = [w.list.itemWidget(w.list.item(i)) for i in range(w.list.count())]
+            for index, state in ((2, "done"), (3, "skipped"), (4, "cancelled"), (5, "error"), (7, "error")):
+                w._on_progress(index + 1, {"event": state})
+            submit.reset_mock()
+            w.select_visible_action.trigger()
+            w.search_edit.setText("show/")
+            self.assertEqual(w.selection_lbl.text(), "선택 6개")
+            w.deselect_action.trigger()
+            self.assertFalse(any(action.isEnabled() for action in (w.cancel_action, w.retry_action, w.remove_action)))
+
+            w.list.setCurrentRow(2)
+            QTest.keyClick(w.list, Qt.Key_Down, Qt.ShiftModifier)
+            self.assertEqual([w.list.row(item) for item in w.list.selectedItems()], [2, 3])
+            self.assertTrue(w.remove_action.isEnabled())
+            self.assertFalse(w.cancel_action.isEnabled() or w.retry_action.isEnabled())
+            w.select_visible_action.trigger()
+
+            def finish_during_confirmation(parent, title, message, *buttons):
+                self.assertIn("2개", message)
+                self.assertIn("파일은 삭제하지 않습니다", message)
+                w._on_progress(2, {"event": "done"})
+                return QMessageBox.Yes
+
+            with patch.object(QMessageBox, "question", side_effect=finish_during_confirmation) as question:
+                w.cancel_action.trigger()
+            question.assert_called_once()
+            cancel.assert_called_once_with(1)
+            self.assertFalse(w.cancel_action.isEnabled())
+            w.retry_action.trigger()
+            self.assertEqual([args.args[0] for args in submit.call_args_list], [5, 6])
+            self.assertTrue(rows[3].job.dedup)
+            self.assertEqual(rows[3].status, "skipped")
+
+            w._on_progress(6, {"event": "error"})
+            w.list.item(2).setSelected(False)  # A visible but unselected completion must survive.
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.No):
+                w.remove_action.trigger()
+            self.assertEqual(w.list.count(), 8)
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes) as confirm_remove:
+                w.remove_action.trigger()
+            confirm_remove.assert_called_once()
+            self.assertIn("3개", confirm_remove.call_args.args[2])
+            w.search_edit.clear()
+            self.assertEqual([w.list.itemWidget(w.list.item(i)) for i in range(w.list.count())],
+                             [rows[i] for i in (0, 2, 4, 6, 7)])
+            self.assertEqual(kept.read_bytes(), b"saved media")
+
+    def test_immediate_retry_remains_cancellable_after_old_attempt_exits(self):
+        w = self.window
+        release_first = threading.Event()
+
+        def controlled_job(job, emit, cancel):
+            if not release_first.is_set():
+                emit({"event": "error"})
+                release_first.wait(3)
+            else:
+                emit({"event": "info"})
+                emit({"event": "cancelled" if cancel.wait(3) else "error"})
+
+        def wait_for(row, state):
+            deadline = time.monotonic() + 2
+            while row.status != state and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(0.005)
+            self.assertEqual(row.status, state)
+
+        with patch("dawn.app.run_job", side_effect=controlled_job):
+            try:
+                w.url_edit.setPlainText("https://example.org/immediate-retry")
+                w.start_btn.click()
+                row = w.list.itemWidget(w.list.item(0))
+                wait_for(row, "error")
+                row.retry_btn.click()
+            finally:
+                release_first.set()
+            wait_for(row, "extract")
+            row.cancel_btn.click()
+            wait_for(row, "cancelled")
+
     def test_mixed_batch_cancel_retry_and_clear_keep_files_and_failures(self):
         w = self.window
+        record_patch = patch.object(w.history, "record", wraps=w.history.record)
+        record = record_patch.start()
+        self.addCleanup(record_patch.stop)
         for name in ("first", "second"):
             with wave.open(str(self.root / f"{name}.wav"), "wb") as audio:
                 audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
@@ -127,10 +256,23 @@ class DownloadWindowTest(unittest.TestCase):
                                      [row.status_lbl.text() for row in rows])
 
                 wait_for("done", "cancelled", "error")
+                w.status_filter.setCurrentText("실패·취소")
+                w.search_edit.setText("MISSING")
+                self.assertEqual([w.list.item(i).isHidden() for i in range(3)], [True, True, False])
+                self.assertTrue(rows[2].detail_btn.isVisible())
+                w.search_edit.setText("first")
+                self.assertTrue(w.reset_btn.isVisible())
+                w.reset_btn.click()
+                self.assertFalse(any(w.list.item(i).isHidden() for i in range(3)))
+                w.status_filter.setCurrentText("실패·취소")
                 self.assertTrue(rows[1].retry_btn.isVisible())
                 rows[1].retry_btn.click()
+                self.assertTrue(w.list.item(1).isHidden())
                 wait_for("done", "done", "error")
-                w.clear_btn.click()
+                self.assertCountEqual([(args.args[0].url, args.args[2]) for args in record.call_args_list],
+                                      [(first, "done"), (second, "cancelled"), (missing, "error"), (second, "done")])
+                with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+                    w.clear_action.trigger()
                 self.assertEqual(w.list.count(), 1)
                 self.assertIs(w.list.itemWidget(w.list.item(0)), rows[2])
                 self.assertTrue(rows[2].retry_btn.isVisible())

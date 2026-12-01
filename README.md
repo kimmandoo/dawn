@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="dawn/mascot.png" width="120" alt="Dawn 캐릭터">
+  <img src="dawn/icon.png" width="80" alt="Dawn 로고">
 </p>
 
 <h1 align="center">Dawn</h1>
@@ -18,14 +18,14 @@ Dawn은 [yt-dlp](https://github.com/yt-dlp/yt-dlp)와 [PySide6](https://doc.qt.i
 
 ## 다운로드
 
-[최신 릴리스](https://github.com/kimmandoo/dawn/releases/latest)에서 운영체제에 맞는 파일을 받으세요. 공식 배포본에는 FFmpeg, Deno, 운영체제별 DPI 우회 엔진이 포함됩니다. Python을 별도로 설치할 필요는 없습니다.
+[최신 릴리스](https://github.com/kimmandoo/dawn/releases/latest)에서 운영체제에 맞는 파일을 받으세요. FFmpeg와 Deno가 포함되어 있어 Python이나 변환 도구를 따로 설치할 필요가 없습니다.
 
 | 플랫폼 | 다운로드 | 실행 |
 | --- | --- | --- |
-| Windows x64 | [Dawn-windows-x64.zip](https://github.com/kimmandoo/dawn/releases/latest/download/Dawn-windows-x64.zip) | 압축 해제 후 `Dawn.exe` |
+| Windows x64 | [Dawn.exe](https://github.com/kimmandoo/dawn/releases/latest/download/Dawn.exe) | 받은 파일 하나를 바로 실행 |
 | macOS Apple Silicon · ARM64 | [Dawn-macos-arm64.zip](https://github.com/kimmandoo/dawn/releases/latest/download/Dawn-macos-arm64.zip) | 압축 해제 후 `Dawn.app` |
 
-Windows에서는 `Dawn.exe`와 `goodbyedpi` 폴더를 같은 위치에 두세요. 드라이버는 일회성 임시 폴더가 아닌 이 고정 경로에서 실행됩니다. 실행 파일만 따로 옮기면 동봉된 DPI 우회 엔진을 찾지 못할 수 있습니다.
+Windows에서는 옆에 둘 폴더나 설치할 드라이버가 없습니다. `Dawn.exe`만 다른 폴더로 옮겨도 됩니다. macOS에서는 압축을 풀고 `Dawn.app` 하나를 응용 프로그램 폴더로 옮기세요.
 
 - 배포 앱은 서명되지 않았습니다. macOS에서 실행이 차단되면 시스템의 **개인정보 보호 및 보안** 안내를 확인하세요. 보안 기능을 전체적으로 해제하지 마세요.
 - macOS Intel과 Linux용 공식 배포 파일은 제공하지 않습니다. 소스 실행 및 해당 환경의 우회 엔진 지원은 공식 배포 지원 범위와 별개입니다.
@@ -36,11 +36,12 @@ Windows에서는 `Dawn.exe`와 `goodbyedpi` 폴더를 같은 위치에 두세요
 | --- | --- |
 | 영상 저장 | MP4, 최고 화질·1080p·720p·480p 선택 |
 | 음원 추출 | MP3·M4A·FLAC, 음질 선택, 메타데이터와 정사각형 앨범아트 |
-| 다운로드 관리 | 여러 링크 입력, 동시 작업 1~4개, 진행률·속도·남은 시간, 취소·재시도 |
+| 작업 목록 | 제목·링크 검색과 상태 필터, 여러 작업 선택, 일괄 취소·재시도·목록 정리 |
+| 로컬 작업 기록 | 선택한 경우에만 최근 결과 100건 보관, 앱을 다시 열어 조회하거나 저장 폴더 열기 |
 | 형식별 저장 기록 | 같은 링크의 영상과 음원을 각각 저장, MP3·M4A·FLAC 기록 분리 |
 | 재생목록·구간 | 전체 재생목록 또는 개별 영상 선택, 시작·종료 시간 지정 |
 | 로그인·자막 | 브라우저 쿠키 또는 `cookies.txt`, 한국어·영어 자막 저장 |
-| 네트워크 설정 | 선택형 DPI 우회, 수동 프록시, 실행 중인 HTTP 프록시 자동 감지 |
+| 네트워크 설정 | 수동 프록시, 실행 중인 HTTP 프록시 자동 감지, macOS의 선택형 내장 DPI 우회 |
 
 지원 사이트와 추출 가능 여부는 yt-dlp 및 각 사이트의 정책에 따라 달라집니다. 원본에 없는 화질·자막·메타데이터를 생성하지 않습니다.
 
@@ -48,17 +49,36 @@ Windows에서는 `Dawn.exe`와 `goodbyedpi` 폴더를 같은 위치에 두세요
 
 1. **다운로드 링크**에 입력하거나 창으로 끌어옵니다. 여러 링크는 공백이나 줄바꿈으로 구분합니다. **붙여넣기** 버튼은 기존 입력을 지우지 않고 끝에 링크를 추가합니다.
 2. 같은 카드에서 **저장 형식**(영상 / 음원), 화질·음질, **저장 위치**를 확인합니다.
-3. **다운로드**를 누르거나 링크 입력란에서 `Enter`를 누릅니다. **다운로드 목록**에서 진행 상태를 보고, 완료 후 **폴더 열기**로 결과를 확인합니다.
+3. **다운로드**를 누르거나 링크 입력란에서 `Enter`를 누릅니다. 넓은 창에서는 입력과 **작업 목록**을 나란히 봅니다. 좁은 창에서는 작업을 추가하면 목록 탭이 열리며, **새 다운로드**로 돌아가도 입력 중인 내용이 유지됩니다.
+
+목록에서 제목이나 링크를 검색하고 **진행 중 / 완료·건너뜀 / 실패·취소**로 좁힐 수 있습니다. 검색과 필터는 파일이나 작업 자체를 변경하지 않습니다.
 
 기본값은 수동 시작입니다. **설정 → 다운로드**에서 붙여넣기·끌어오기 자동 다운로드를 켜면 링크를 추가한 뒤 0.7초 후 시작합니다. 직접 타이핑할 때는 자동으로 시작하지 않습니다. 링크를 복사하기만 해도 받으려면 별도 옵션인 **클립보드 감시**를 켜세요.
+
+### 여러 작업 관리
+
+**작업 목록**에서 `Shift`로 범위를, `Ctrl`(macOS는 `⌘`)로 개별 항목을 선택한 뒤 **관리**를 엽니다. 검색이나 필터로 목록을 먼저 좁힐 수 있습니다.
+
+| 선택 작업에 적용할 동작 | 대상 |
+| --- | --- |
+| 취소 | 대기·진행 중인 작업 |
+| 다시 시도 | 실패·취소된 작업. 이미 저장해서 건너뛴 항목은 강제로 다시 받지 않습니다. |
+| 목록에서 제거 | 종료된 작업. 진행 중인 작업이나 실제 파일은 건드리지 않습니다. |
+
+선택 동작은 **현재 보이는 항목**에만 적용됩니다. **관리 → 목록 전체의 완료·건너뜀·취소 정리**만 검색 결과와 관계없이 동작하며, 실패한 작업은 남겨 둡니다.
+
+### 앱을 닫은 뒤에도 기록 보기
+
+**작업 목록 → 기록**에서 이 기기에 결과를 남길지 선택합니다. 기본값은 꺼짐입니다. 켠 뒤 종료된 작업의 제목, 시각, 상태, 형식, 저장 위치만 최근 100건까지 보관합니다. 원본 링크·쿠키·프록시·오류 원문은 이 기록에 저장하지 않습니다.
+
+기록에서 폴더를 열거나 선택한 기록만 지울 수 있습니다. 기록을 끄면 전체 기록을 지울지 먼저 확인합니다. 어느 쪽이든 내려받은 파일과 형식별 중복 방지 기록은 그대로입니다. 앱을 다시 열어도 예전 작업을 자동으로 다운로드하지 않습니다.
 
 ### 중복·재시도 동작
 
 - 한 번에 입력한 동일한 링크는 한 번만 추가합니다. 같은 저장 위치·링크·형식의 작업이 이미 진행 중이면 해당 항목으로 이동하고, 새로 추가하지 않은 링크는 입력란에 남깁니다.
 - 같은 링크라도 영상과 음원은 별도 작업입니다. 서로 다른 음원 형식도 각각 받을 수 있습니다.
 - 저장 기록이 있는 형식은 **건너뜀**으로 표시합니다. 다시 저장하려면 해당 항목의 **다시 받기**를 누르세요.
-- 실패하거나 취소한 작업은 **다시 시도**할 수 있습니다. 긴 오류 메시지는 항목에 마우스를 올려 확인합니다.
-- **완료 항목 정리**는 완료·건너뜀·취소 항목만 목록에서 제거합니다. 실제 파일과 실패 항목은 삭제하지 않습니다.
+- 실패하거나 취소한 작업은 **다시 시도**할 수 있습니다. **오류 보기**에서 실패 이유 전체를 읽고 복사할 수 있습니다.
 
 기존 `.dawn-archive.txt`에는 형식 정보가 없어 새 형식별 기록으로 합치지 않습니다. 기존 영상·음원 파일은 유지됩니다.
 
@@ -67,6 +87,8 @@ Windows에서는 `Dawn.exe`와 `goodbyedpi` 폴더를 같은 위치에 두세요
 | 동작 | Windows | macOS |
 | --- | --- | --- |
 | 링크 입력란 이동 | `Ctrl+L` | `⌘+L` |
+| 작업 목록 검색 | `Ctrl+F` | `⌘+F` |
+| 설정 열기 | `Ctrl+,` | `⌘+,` |
 | 붙여넣기 | `Ctrl+V` | `⌘+V` |
 | 입력한 링크 다운로드 | 링크 입력란에서 `Enter` | 링크 입력란에서 `Enter` |
 | 링크 입력란에서 줄바꿈 | `Shift+Enter` | `Shift+Enter` |
@@ -79,18 +101,9 @@ Windows에서는 `Dawn.exe`와 `goodbyedpi` 폴더를 같은 위치에 두세요
 
 ## 네트워크와 DPI 우회
 
-**설정 → 네트워크 → DPI 검열 우회 사용**에서 활성화합니다. 기본값은 꺼짐입니다.
+Windows에서는 **설정 → 네트워크**에서 직접 입력한 프록시 또는 HTTP 프록시 자동 감지를 사용합니다. 단일 실행 파일 배포로 전환하면서 GoodbyeDPI·WinDivert와 관리자 권한 요청을 제거했습니다. 이전 버전에서 내장 우회를 켰다면 업그레이드 시 자동 시작과 클립보드 감시가 꺼집니다. 연결 설정을 확인한 뒤 필요한 옵션만 다시 켜세요.
 
-| 환경 | 엔진·방식 | 권한과 영향 범위 |
-| --- | --- | --- |
-| Windows x64 | [GoodbyeDPI 0.2.2](https://github.com/ValdikSS/GoodbyeDPI/releases/tag/0.2.2)·WinDivert, 패킷 분할·1.1.1.1로 UDP DNS 전달 | 관리자 권한 필요. 실행 중 다른 앱의 트래픽에도 영향을 줄 수 있음 |
-| macOS / Linux ARM64·x86_64 소스 환경 | [SpoofDPI 1.5.5](https://github.com/xvzc/spoofdpi/releases/tag/v1.5.5), 로컬 HTTP 프록시·TLS SNI 분할·1.1.1.1 DoH | 관리자 권한 불필요. Dawn의 다운로드 요청에 적용 |
-
-- **Windows:** 설정창의 **관리자 권한으로 다시 열기**를 사용합니다. 진행 중인 작업은 먼저 완료하거나 취소해야 합니다. 권한 요청을 취소하면 기존 창이 유지됩니다. 초기 필터 확인에 약 21초가 걸릴 수 있습니다.
-- Windows에서는 동시 작업들이 엔진을 공유하며 마지막 작업이 끝나면 종료합니다. macOS/Linux에서는 작업별 프록시를 종료합니다. 앱 종료 시에도 앱이 시작한 엔진을 정리합니다.
-- DPI 우회는 수동 프록시·자동 감지보다 우선합니다. 끄면 기존 프록시 설정을 다시 사용합니다. 영상·음원과 앨범아트 요청에는 같은 연결 경로를 적용합니다.
-- 엔진 시작에 실패하면 이유를 표시합니다. 요청한 우회를 조용히 끄고 직접 연결로 전환하지 않습니다.
-- macOS/Linux의 시스템 프록시 설정은 변경하지 않습니다. 별도 SpoofDPI 인스턴스의 상태 파일이 감지되면 시작을 중단합니다. 외부 인스턴스는 정상 종료하고 동시 실행을 피하세요.
+macOS 앱과 지원되는 Linux 소스 환경에서는 **설정 → 네트워크 → DPI 우회 사용**으로 내장 [SpoofDPI](https://github.com/xvzc/spoofdpi/releases/tag/v1.5.5)를 선택할 수 있습니다. 기본값은 꺼짐입니다. 켜면 수동·자동 프록시 대신 다운로드별 로컬 프록시를 사용하고 작업 종료 시 정리합니다. 시스템 프록시는 바꾸지 않으며, 엔진 시작 실패 시 직접 연결하지 않고 오류를 표시합니다.
 
 **VPN이 아니며 우회를 보장하지 않습니다.** IP 자체 차단, 계정·연령 확인, 유료 콘텐츠 접근 권한은 별개입니다. `geo-bypass`도 DPI 우회와 다른 yt-dlp 옵션입니다. 실제 ISP 차단 환경은 별도 검증이 필요합니다.
 
@@ -127,7 +140,7 @@ py -3.12 -m venv .venv
 
 `Dawn.command`와 `Dawn.bat`도 사용할 수 있습니다. 런처는 필요한 개발 환경을 준비하고, `dist`에 빌드 결과가 있으면 소스 대신 해당 앱을 실행합니다. 소스 변경을 바로 확인할 때는 위의 `main.py` 실행 명령을 사용하세요.
 
-소스 환경에서 DPI 우회를 사용하려면 가상환경의 Python으로 `scripts/fetch_bypass.py`를 먼저 실행합니다. 엔진과 라이선스는 `vendor`에 저장됩니다.
+macOS/Linux 소스 환경에서 내장 DPI 우회를 사용하려면 가상환경의 Python으로 `scripts/fetch_bypass.py`를 먼저 실행합니다. Windows에서는 필요하지 않습니다.
 
 ### 검사
 
@@ -141,7 +154,7 @@ macOS에서는 다음을 실행합니다. Windows에서는 `.venv/bin/python`을
 
 ### 빌드
 
-자체 배포본에 Deno를 포함하려면 빌드 전에 설치하고 `PATH`에 등록하세요.
+빌드 전 Deno를 설치하고 `PATH`에 등록하세요. 배포본을 사용하는 사람은 Deno를 설치할 필요가 없습니다.
 
 **macOS**
 
@@ -153,26 +166,27 @@ macOS에서는 다음을 실행합니다. Windows에서는 `.venv/bin/python`을
 **Windows · PowerShell**
 
 ```powershell
-.venv\Scripts\python scripts\fetch_bypass.py
 .venv\Scripts\python -m PyInstaller dawn.spec --noconfirm
-# dist\Dawn.exe + dist\goodbyedpi\
+# dist\Dawn.exe
 ```
 
-우회 엔진은 빌드 준비 단계에서 공식 릴리스의 SHA256을 검증하고 라이선스와 함께 묶습니다. 앱 실행 중에는 자동으로 내려받지 않습니다.
+macOS의 내장 우회 엔진은 빌드 준비 단계에서 공식 릴리스의 SHA256을 검증하고 라이선스와 함께 묶습니다.
 
-빌드한 앱의 실제 다운로드·변환·엔진 기동을 확인하려면 다음을 실행합니다. Windows에서는 관리자 권한이 필요합니다.
+Windows에서는 `python scripts/smoke_packaged.py`로 실행 파일만 빈 폴더에 복사해 실제 다운로드·변환을 검사합니다. 관리자 권한은 필요하지 않습니다. macOS에서 앱 내부 엔진까지 검사하려면 다음을 실행합니다.
 
 ```bash
 .venv/bin/python scripts/smoke_packaged.py --dpi-bypass
 ```
 
-`--source`를 추가하면 빌드된 실행 파일 대신 현재 소스로 같은 검사를 수행합니다. Windows 배포 앱 검사는 소스에서 우회 엔진을 먼저 실행하기 전에 수행합니다.
+`--source`를 추가하면 빌드된 앱 대신 현재 소스로 검사합니다.
 
 [릴리스 워크플로](.github/workflows/release.yml)는 Windows x64와 macOS 15 ARM64에서 빌드하고 필수 검사를 통과한 패키지를 배포합니다. 외부 사이트 검사는 네트워크·사이트 정책의 영향을 받으므로 로컬 패키지 검사와 구분합니다.
 
-### 캐릭터와 아이콘
+### 로고와 팔레트
 
-원본은 [`dawn/mascot.svg`](dawn/mascot.svg)입니다. 수정 후 다음 명령으로 화면용 PNG와 Windows ICO·macOS ICNS를 함께 생성합니다. 배포 앱에도 적용하려면 다시 빌드해야 합니다.
+로고 원본은 [`dawn/logo.svg`](dawn/logo.svg)입니다. 수평선 위로 떠오르는 해와 다운로드 트레이를 하나의 표식으로 사용합니다. 화면은 코발트 `#315BE8` 하나를 강조색으로, 선택 배경에는 `#EDF1FF`, 본문에는 `#182033`, 작업 공간에는 `#F4F6FA`를 사용합니다. 색상과 스타일은 [`dawn/theme.py`](dawn/theme.py)에서 관리합니다.
+
+다음 명령으로 PNG·Windows ICO·macOS ICNS를 함께 생성합니다.
 
 ```bash
 .venv/bin/python scripts/render_icons.py
@@ -183,9 +197,10 @@ macOS에서는 다음을 실행합니다. Windows에서는 `.venv/bin/python`을
 | 경로 | 역할 |
 | --- | --- |
 | `dawn/app.py` | 화면, 설정, 작업 큐, 진행 상태 |
+| `dawn/history.py` | 이 기기에 보관하는 작업 결과와 기록 창 |
 | `dawn/downloader.py` | 다운로드·변환, 저장 기록, 메타데이터·앨범아트 |
-| `dawn/bypass.py` | 우회 엔진 탐색, 권한, 실행·종료 관리 |
-| `dawn/mascot.svg` | 캐릭터 원본 |
+| `dawn/bypass.py` | 지원 플랫폼의 내장 프록시 탐색·실행·종료 |
+| `dawn/logo.svg`, `dawn/theme.py` | 로고 원본과 UI 팔레트 |
 | `scripts/` | 엔진 준비, 아이콘 생성, 패키지 검사 |
 | `tests/` | 실제 로컬 다운로드를 사용하는 회귀 검사 |
 | `dawn.spec` | PyInstaller 패키징 설정 |
@@ -207,6 +222,6 @@ Dawn은 다음 프로젝트를 사용하며, 각각의 라이선스와 배포 �
 - [PySide6 / Qt for Python](https://doc.qt.io/qtforpython-6/licenses.html)
 - [FFmpeg](https://ffmpeg.org/legal.html), [imageio-ffmpeg](https://github.com/imageio/imageio-ffmpeg)
 - [Deno](https://github.com/denoland/deno), [Mutagen](https://github.com/quodlibet/mutagen), [Pillow](https://github.com/python-pillow/Pillow)
-- [GoodbyeDPI](https://github.com/ValdikSS/GoodbyeDPI), [WinDivert](https://reqrypt.org/windivert.html), [SpoofDPI](https://github.com/xvzc/spoofdpi)
+- [SpoofDPI](https://github.com/xvzc/spoofdpi) (macOS 배포본)
 
 동봉한 우회 엔진의 라이선스와 저작권 고지는 배포 파일에 유지됩니다. 다운로드 대상의 이용약관과 저작권, 적용되는 법률을 준수하세요.

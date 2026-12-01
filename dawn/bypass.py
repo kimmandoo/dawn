@@ -1,10 +1,8 @@
-"""Job-scoped SpoofDPI proxies and a shared Windows GoodbyeDPI process."""
+"""Job-scoped local SpoofDPI proxies on macOS and Linux."""
 from __future__ import annotations
 
 import atexit
-import ctypes
 import os
-import platform
 import re
 import shutil
 import signal
@@ -27,61 +25,31 @@ _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _registry_lock = threading.Lock()
 _children: set[_Child] = set()
 _shutting_down = False
-_windows_lock = threading.Lock()
-_windows_child: _Child | None = None
-_windows_users = 0
 _port_lock = threading.Lock()
 _ports: set[int] = set()
 
 
-def is_admin() -> bool:
-    """Return whether this Windows process is elevated; never request elevation."""
-    if sys.platform != "win32":
-        return False
-    try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
-    except (AttributeError, OSError):
-        return False
+def bypass_supported() -> bool:
+    """Whether this platform supports the managed local proxy."""
+    return sys.platform in {"darwin", "linux"}
 
 
 def find_bypass_engine() -> str | None:
-    """Find an installed engine without downloading or modifying anything."""
-    if sys.platform == "win32":
-        if platform.machine().lower() not in {"amd64", "x86_64"}:
-            return None
-        relative = Path("goodbyedpi/x86_64/goodbyedpi.exe")
-        executable = "goodbyedpi.exe"
-    elif sys.platform in {"darwin", "linux"}:
-        relative = Path("spoofdpi")
-        executable = "spoofdpi"
-    else:
+    """Find an installed SpoofDPI without downloading or modifying anything."""
+    if not bypass_supported():
         return None
-
     candidates: list[Path] = []
     bundled = getattr(sys, "_MEIPASS", None)
-    if sys.platform == "win32" and getattr(sys, "frozen", False):
-        # WinDivert must outlive the onefile extraction directory safely.
-        candidates.append(Path(sys.executable).resolve().parent / relative)
-    elif bundled:
-        candidates.append(Path(bundled) / relative)
-    vendor = Path(__file__).resolve().parent.parent / "vendor"
-    candidates.append(vendor / relative if sys.platform == "win32"
-                      else vendor / "spoofdpi" / executable)
-    on_path = shutil.which(executable)
+    if bundled:
+        candidates.append(Path(bundled) / "spoofdpi")
+    candidates.append(Path(__file__).resolve().parents[1] / "vendor" / "spoofdpi" / "spoofdpi")
+    on_path = shutil.which("spoofdpi")
     if on_path:
         candidates.append(Path(on_path))
-    if sys.platform != "win32":
-        candidates.extend(Path(base) / executable
-                          for base in ("/opt/homebrew/bin", "/usr/local/bin"))
+    candidates.extend(Path(base) / "spoofdpi" for base in ("/opt/homebrew/bin", "/usr/local/bin"))
     for candidate in candidates:
-        if not candidate.is_file() or not os.access(candidate, os.X_OK):
-            continue
-        if sys.platform == "win32" and not all(
-            (candidate.parent / name).is_file()
-            for name in ("WinDivert.dll", "WinDivert64.sys")
-        ):
-            continue
-        return str(candidate.resolve())
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate.resolve())
     return None
 
 
@@ -101,9 +69,6 @@ class _Child:
         self._log_lock = threading.Lock()
         self._stop_lock = threading.Lock()
         self._stopped = False
-        options = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {
-            "start_new_session": True,
-        }
         self.process = subprocess.Popen(
             command,
             stdin=subprocess.DEVNULL,
@@ -111,7 +76,7 @@ class _Child:
             stderr=subprocess.STDOUT,
             bufsize=0,
             cwd=str(Path(command[0]).parent),
-            **options,
+            start_new_session=True,
         )
         # Daemon status allows atexit to run; stop() still joins this owned thread.
         try:
@@ -148,30 +113,19 @@ class _Child:
     def _terminate(self) -> None:
         if self.process.poll() is None:
             try:
-                if sys.platform == "win32":
-                    self.process.terminate()
-                else:
-                    os.killpg(self.process.pid, signal.SIGTERM)
+                os.killpg(self.process.pid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
             try:
                 self.process.wait(timeout=2)
             except subprocess.TimeoutExpired:
-                try:
-                    if sys.platform == "win32":
-                        self.process.kill()
-                    else:
-                        os.killpg(self.process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                self.process.wait()
+                pass
         # SpoofDPI can invoke short-lived route-discovery helpers. Do not leave
         # descendants holding the output pipe open after their parent exits.
-        if sys.platform != "win32":
-            try:
-                os.killpg(self.process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        try:
+            os.killpg(self.process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
         self.process.wait()
 
     def stop(self) -> None:
@@ -205,44 +159,29 @@ def _spawn(command: list[str], name: str, cancel: threading.Event) -> _Child:
     return child
 
 
-def _wait_ready(child: _Child, cancel: threading.Event, port: int | None = None) -> None:
-    started = time.monotonic()
-    windows = port is None
-    deadline = started + (22 if windows else 15)
-    marker = ("Filter activated, GoodbyeDPI is now running!" if windows
-              else f"server started on 127.0.0.1:{port};")
+def _wait_ready(child: _Child, cancel: threading.Event, port: int) -> None:
+    deadline = time.monotonic() + 15
+    marker = f"server started on 127.0.0.1:{port};"
     while True:
         _check_cancel(cancel)
         if child.process.poll() is not None:
-            # Reap and finish draining before rendering the final stderr tail.
             child.stop()
             raise child.error("시작 중 종료되었습니다. 배포 파일과 네트워크/보안 설정을 확인해 주세요.")
         if time.monotonic() >= deadline:
             raise child.error("연결 준비 시간이 초과되었습니다. 인터넷 연결과 방화벽을 확인해 주세요.")
         log = child.diagnostics()
-        if windows and "Error opening filter:" in log:
-            raise child.error("WinDivert 필터를 열 수 없습니다. 관리자 권한과 보안 프로그램의 차단 여부를 확인해 주세요.")
-        if not windows:
-            version = re.search(r"\bversion=\"?(v?[^\s\";]+)", log)
-            if version and version.group(1).removeprefix("v") != "1.5.5":
-                raise child.error("SpoofDPI v1.5.5가 필요합니다. 동봉된 엔진을 다시 설치해 주세요.")
+        version = re.search(r"\bversion=\"?(v?[^\s\";]+)", log)
+        if version and version.group(1).removeprefix("v") != "1.5.5":
+            raise child.error("SpoofDPI v1.5.5가 필요합니다. 동봉된 엔진을 다시 설치해 주세요.")
         if marker in log:
-            if not windows:
-                if not version:
-                    raise child.error("엔진 버전을 확인할 수 없습니다. SpoofDPI v1.5.5를 다시 설치해 주세요.")
-                try:
-                    with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                        pass
-                except OSError:
-                    cancel.wait(0.05)
-                    continue
-            _check_cancel(cancel)
-            if child.process.poll() is None:
-                return
-        # GoodbyeDPI 0.2.2 may buffer printf when stdout is redirected. Its
-        # filter-init failure path sleeps 20 seconds before exit. Waiting past
-        # that delay is a conservative liveness check, not proof of filtering.
-        if windows and time.monotonic() - started >= 21:
+            if not version:
+                raise child.error("엔진 버전을 확인할 수 없습니다. SpoofDPI v1.5.5를 다시 설치해 주세요.")
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    pass
+            except OSError:
+                cancel.wait(0.05)
+                continue
             _check_cancel(cancel)
             if child.process.poll() is None:
                 return
@@ -295,7 +234,17 @@ def _check_spoofdpi_state() -> None:
 
 
 @contextmanager
-def _spoofdpi(executable: str, cancel: threading.Event) -> Iterator[str]:
+def bypass_connection(cancel: threading.Event) -> Iterator[str]:
+    """Yield a ready job-local proxy; never silently downgrade to direct traffic."""
+    _check_cancel(cancel)
+    if not bypass_supported():
+        raise BypassError("이 운영체제는 DPI 우회를 지원하지 않습니다. macOS 또는 Linux에서 사용해 주세요.")
+    executable = find_bypass_engine()
+    if executable is None:
+        raise BypassError(
+            "SpoofDPI를 찾을 수 없습니다. Dawn 배포 파일을 다시 설치해 주세요. "
+            "개발 환경에서는 python scripts/fetch_bypass.py를 실행해 주세요."
+        )
     _check_spoofdpi_state()
     with _reserved_port() as port:
         command = [
@@ -314,73 +263,6 @@ def _spoofdpi(executable: str, cancel: threading.Event) -> Iterator[str]:
                 raise child.error("다운로드 중 엔진이 종료되었습니다. 네트워크/보안 설정을 확인해 주세요.")
         finally:
             child.stop()
-
-
-@contextmanager
-def _goodbyedpi(executable: str, cancel: threading.Event) -> Iterator[str]:
-    global _windows_child, _windows_users
-    if not is_admin():
-        raise BypassError(
-            "Windows DPI 우회는 관리자 권한이 필요합니다. "
-            "Dawn의 '관리자 권한으로 다시 열기'를 선택한 뒤 다운로드를 다시 시도해 주세요."
-        )
-    while not _windows_lock.acquire(timeout=0.1):
-        _check_cancel(cancel)
-    try:
-        _check_cancel(cancel)
-        if _windows_child is None:
-            child = _spawn([
-                executable, "-p", "-r", "-s", "-e", "2",
-                "--native-frag", "--max-payload",
-                "--dns-addr", "1.1.1.1", "--dns-port", "53",
-            ], "GoodbyeDPI", cancel)
-            try:
-                _wait_ready(child, cancel)
-                _check_cancel(cancel)
-            except BaseException:
-                child.stop()
-                raise
-            _windows_child = child
-        child = _windows_child
-        if child.process.poll() is not None:
-            raise child.error("공유 우회 엔진이 종료되었습니다. 진행 중인 작업을 중지한 뒤 다시 시도해 주세요.")
-        _windows_users += 1
-    finally:
-        _windows_lock.release()
-    try:
-        _check_cancel(cancel)
-        # An empty proxy explicitly disables inherited proxies in yt-dlp.
-        # GoodbyeDPI filters Windows traffic, rather than serving a proxy.
-        yield ""
-        _check_cancel(cancel)
-        if child.process.poll() is not None:
-            raise child.error("다운로드 중 우회 엔진이 종료되었습니다. WinDivert 차단 여부를 확인해 주세요.")
-    finally:
-        with _windows_lock:
-            _windows_users -= 1
-            if _windows_users == 0:
-                _windows_child = None
-                child.stop()
-
-
-@contextmanager
-def bypass_connection(cancel: threading.Event) -> Iterator[str]:
-    """Yield a job proxy URL, or '' while Windows packet filtering is active."""
-    _check_cancel(cancel)
-    if sys.platform not in {"darwin", "linux", "win32"}:
-        raise BypassError("이 운영체제는 DPI 우회를 지원하지 않습니다. macOS, Linux 또는 Windows x64를 사용해 주세요.")
-    if sys.platform == "win32" and platform.machine().lower() not in {"amd64", "x86_64"}:
-        raise BypassError("동봉된 WinDivert 드라이버는 Windows x64 전용입니다. Windows x64에서 실행해 주세요.")
-    executable = find_bypass_engine()
-    if executable is None:
-        raise BypassError(
-            "DPI 우회 엔진을 찾을 수 없습니다. Dawn 배포 파일을 다시 설치해 주세요. "
-            "개발 환경에서는 python scripts/fetch_bypass.py를 실행해 주세요. "
-            "Windows는 goodbyedpi.exe, WinDivert.dll, WinDivert64.sys가 함께 있어야 합니다."
-        )
-    manager = _goodbyedpi if sys.platform == "win32" else _spoofdpi
-    with manager(executable, cancel) as proxy:
-        yield proxy
 
 
 def shutdown_bypass() -> None:

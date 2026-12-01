@@ -4,6 +4,7 @@ import argparse
 import functools
 import http.server
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,11 @@ def main() -> int:
             pass
 
     with tempfile.TemporaryDirectory(prefix="dawn-package-smoke-") as directory:
+        # Run the release executable with no adjacent files or checkout as cwd.
+        workdir = Path(directory) / "standalone"
+        workdir.mkdir()
+        if not args.source and sys.platform == "win32":
+            executable = Path(shutil.copy2(executable, workdir))
         media = Path(directory) / "sample.wav"
         with wave.open(str(media), "wb") as audio:
             audio.setnchannels(1)
@@ -53,7 +59,7 @@ def main() -> int:
             command += ["--selftest", f"http://127.0.0.1:{server.server_port}/sample.wav"]
             if args.dpi_bypass:
                 command.append("--dpi-bypass")
-            result = subprocess.run(command, timeout=120, stdout=sys.stdout, stderr=sys.stderr)
+            result = subprocess.run(command, cwd=workdir, timeout=120, stdout=sys.stdout, stderr=sys.stderr)
             if result.returncode:
                 print(f"Download failed with exit code {result.returncode}", file=sys.stderr)
                 return 1

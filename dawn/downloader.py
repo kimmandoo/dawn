@@ -162,10 +162,7 @@ def _js_runtimes() -> dict:
 
 
 def detect_local_proxy(timeout: float = 0.4) -> Optional[str]:
-    """Probe common local HTTP CONNECT proxy ports.
-
-    GoodbyeDPI is a packet filter, not a proxy; it is managed separately.
-    """
+    """Probe common local HTTP CONNECT proxy ports."""
     import socket
     from concurrent.futures import ThreadPoolExecutor
 

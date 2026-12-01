@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, asset: Dawn-windows-x64.zip }
+          - { os: windows-latest, asset: Dawn.exe }
           - { os: macos-15, asset: Dawn-macos-arm64.zip }      # Apple Silicon
     runs-on: ${{ matrix.os }}
     steps:
@@ -34,6 +34,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Fetch pinned bypass engine and licenses
+        if: runner.os == 'macOS'
         run: python scripts/fetch_bypass.py
 
       - name: Verify format coexistence and thumbnail reuse
@@ -42,11 +43,30 @@ jobs:
       - name: Build
         run: python -m PyInstaller dawn.spec --noconfirm --clean
 
-      - name: Verify packaged DPI engine and local audio conversion
-        run: python scripts/smoke_packaged.py --dpi-bypass
+      - name: Verify standalone Windows executable and local audio conversion
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $outputs = @(Get-ChildItem -Force dist)
+          if ($outputs.Count -ne 1 -or $outputs[0].Name -cne 'Dawn.exe' -or $outputs[0].PSIsContainer) {
+            throw "Expected only dist/Dawn.exe from the Windows build"
+          }
+          python scripts/smoke_packaged.py
 
-      - name: Verify source DPI runtime
+      - name: Verify packaged macOS DPI engine and local audio conversion
+        if: runner.os == 'macOS'
+        run: |
+          test -x dist/Dawn.app/Contents/Frameworks/spoofdpi
+          test -s dist/Dawn.app/Contents/Resources/LICENSE.spoofdpi
+          python scripts/smoke_packaged.py --dpi-bypass
+
+      - name: Verify macOS source DPI runtime
+        if: runner.os == 'macOS'
         run: python scripts/smoke_packaged.py --source --dpi-bypass
+
+      - name: Verify Windows source download
+        if: runner.os == 'Windows'
+        run: python scripts/smoke_packaged.py --source
 
       - name: Selftest (real download, ffmpeg + ejs + deno smoke)
         shell: bash
@@ -58,23 +78,18 @@ jobs:
           fi
         continue-on-error: true   # YouTube may rate-limit CI IPs; binary still ships
 
-      - name: Package artifact (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: Compress-Archive -Path dist\Dawn.exe,dist\goodbyedpi -DestinationPath ${{ matrix.asset }}
-
       - name: Package artifact (macOS)
         if: runner.os == 'macOS'
         run: |
           cd dist
-          ditto -c -k --sequesterRsrc --keepParent Dawn.app "../${{ matrix.asset }}"
-          cd ..
+          ditto -c -k --sequesterRsrc --keepParent Dawn.app "${{ matrix.asset }}"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
 
   release:
     needs: build
@@ -90,5 +105,8 @@ jobs:
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/*.zip
+          files: |
+            artifacts/Dawn.exe
+            artifacts/Dawn-macos-arm64.zip
+          fail_on_unmatched_files: true
           generate_release_notes: true
