@@ -68,9 +68,7 @@ class DownloadWindowTest(unittest.TestCase):
 
     def test_equal_length_paste_auto_starts_but_typing_does_not(self):
         w = self.window
-        blocked = self.root / "not-a-folder"
-        blocked.touch()
-        w.folder_edit.setText(str(blocked))
+        w.pause_action.trigger()
         w.auto_chk.setChecked(True)
         w._auto_timer.setInterval(0)
         editor = w.url_edit
@@ -80,14 +78,14 @@ class DownloadWindowTest(unittest.TestCase):
         editor.clear()
         QTest.keyClicks(editor, first)
         self.app.processEvents()
-        self.assertNotIn("저장 폴더", w.feedback_lbl.text())
+        self.assertEqual(w.list.count(), 0)
         editor.selectAll()
         self.app.clipboard().setText(second)
         QTest.keySequence(editor, QKeySequence(QKeySequence.StandardKey.Paste))
         self.app.processEvents()
-        self.assertIn("저장 폴더를 만들 수 없어요", w.feedback_lbl.text())
-        self.assertEqual(editor.toPlainText(), second)
-        self.assertEqual(w.list.count(), 0)
+        self.assertEqual(editor.toPlainText(), "")
+        self.assertEqual(w.list.count(), 1)
+        self.assertEqual(w.list.itemWidget(w.list.item(0)).job.url, second)
 
     def test_compact_navigation_keeps_draft_and_keyboard_access(self):
         w = self.window
@@ -135,6 +133,7 @@ class DownloadWindowTest(unittest.TestCase):
             w.url_edit.setPlainText("\n".join(f"https://example.org/{name}" for name in names))
             w.start_btn.click()
             kept = self.root / "downloads" / "kept.mp4"
+            kept.parent.mkdir(exist_ok=True)
             kept.write_bytes(b"saved media")
             rows = [w.list.itemWidget(w.list.item(i)) for i in range(w.list.count())]
             for index, state in ((2, "done"), (3, "skipped"), (4, "cancelled"), (5, "error"), (7, "error")):
@@ -202,7 +201,7 @@ class DownloadWindowTest(unittest.TestCase):
                 time.sleep(0.005)
             self.assertEqual(row.status, state)
 
-        with patch("dawn.app.run_job", side_effect=controlled_job):
+        with patch("dawn.queueing.run_job", side_effect=controlled_job):
             try:
                 w.url_edit.setPlainText("https://example.org/immediate-retry")
                 w.start_btn.click()

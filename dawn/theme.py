@@ -2,8 +2,9 @@
 from functools import cache
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QIcon, QPainter, QPixmap
+from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtWidgets import QComboBox
 
 
 ACCENT = "#315BE8"
@@ -35,6 +36,19 @@ def glyph(name: str, color: str) -> QIcon:
     QSvgRenderer(svg.encode()).render(painter)
     painter.end()
     return QIcon(pixmap)
+
+
+class Dropdown(QComboBox):
+    """Draw a visible disclosure arrow independently of the native theme."""
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor(MUTED), 1.5))
+        x, y = self.width() - 16, self.height() // 2
+        painter.drawLine(x - 4, y - 2, x, y + 2)
+        painter.drawLine(x, y + 2, x + 4, y - 2)
 
 
 STYLESHEET = f"""

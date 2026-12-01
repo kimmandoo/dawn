@@ -14,6 +14,7 @@ import yt_dlp
 from yt_dlp.networking import Request
 
 from .bypass import bypass_connection
+from .results import result_location
 
 def _find_ffmpeg() -> str:
     """Bundled imageio-ffmpeg binary; under PyInstaller it lands in
@@ -696,6 +697,12 @@ def run_job(
         with ExitStack() as connections:
             if cancel.is_set():
                 raise Cancelled()
+            try:
+                os.makedirs(job.outdir, exist_ok=True)
+                tempdir = connections.enter_context(TemporaryDirectory(prefix=".dawn-", dir=os.path.abspath(job.outdir)))
+            except OSError as exc:
+                progress({"event": "error", "recovery": "folder", "message": str(exc)})
+                return
             if job.dpi_bypass:
                 progress({"event": "info", "message": "DPI 우회 연결 준비 중…"})
                 proxy = connections.enter_context(bypass_connection(cancel))
@@ -705,9 +712,6 @@ def run_job(
                 job = replace(job, proxy=detect_local_proxy())
             if cancel.is_set():
                 raise Cancelled()
-            tempdir = connections.enter_context(
-                TemporaryDirectory(prefix=".dawn-", dir=os.path.abspath(job.outdir))
-            )
             info, archive_skipped = _try_download(
                 job, progress, [progress_hook], [pp_hook], cancel, tempdir
             )
@@ -736,7 +740,8 @@ def run_job(
                         _embed_video_covers(info, progress, cancel, client)
             if cancel.is_set():
                 raise Cancelled()
-        progress({"event": "done"})
+        result = result_location(job.outdir, _final_files(info), job.playlist or info.get("entries") is not None)
+        progress({"event": "done", **result})
     except Cancelled:
         progress({"event": "cancelled"})
     except Exception as e:  # noqa: BLE001 - surface message to UI

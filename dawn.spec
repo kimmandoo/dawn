@@ -101,6 +101,6 @@ else:
         icon="dawn/icon.icns",
         info_plist={
             "NSHighResolutionCapable": True,
-            "CFBundleShortVersionString": "0.4.0",
+            "CFBundleShortVersionString": "0.5.0",
         },
     )

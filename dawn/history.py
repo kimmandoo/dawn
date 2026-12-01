@@ -4,22 +4,24 @@ import os
 import re
 from datetime import datetime, timezone
 
-from PySide6.QtCore import QSettings, Qt, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
     QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
 
 from .downloader import DownloadJob
+from .results import inside_folder, result_label, reveal_output
 from .theme import STYLESHEET
 
 _ENABLED = "history/enabled"
 _RESULTS = "history/resultsV1"
+_PATHS = "history/rememberResultPath"
 _LIMIT = 100
 _STATUS = {"done": "완료", "skipped": "건너뜀", "cancelled": "취소", "error": "실패"}
 _FORMATS = {"mp4", "mp3", "m4a", "flac"}
 _FIELDS = {"title", "timestamp", "status", "format", "destination"}
+_WITH_TARGET = _FIELDS | {"result_path", "result_kind"}
 _LINK = re.compile(r"://|//[^\s/]|www\.|\b(?:[\w-]+\.)+[a-z]{2,}\b|\b(?:mailto|data|magnet):", re.I)
 
 
@@ -28,11 +30,14 @@ def _local_dir(value):
 
 
 def _valid(row):
-    if not isinstance(row, dict) or row.keys() != _FIELDS or not all(isinstance(v, str) for v in row.values()):
+    if not isinstance(row, dict) or row.keys() not in (_FIELDS, _WITH_TARGET) or not all(isinstance(v, str) for v in row.values()):
         return False
     if row["status"] not in _STATUS or row["format"] not in _FORMATS or _LINK.search(row["title"]):
         return False
     if row["destination"] and not _local_dir(row["destination"]):
+        return False
+    if "result_path" in row and (row["status"] != "done" or row["result_kind"] not in ("file", "directory")
+                                 or not inside_folder(row["result_path"], row["destination"])):
         return False
     try:
         return datetime.fromisoformat(row["timestamp"]).tzinfo is not None
@@ -52,6 +57,7 @@ class HistoryDialog(QDialog):
         super().__init__(parent)
         self.settings = settings
         self.enabled = str(settings.value(_ENABLED, False)).lower() == "true"
+        self.remember_paths = settings.value(_PATHS, False, type=bool)
         self.setWindowTitle("다운로드 기록")
         self.setStyleSheet(STYLESHEET)
         self.resize(610, 460)
@@ -62,10 +68,14 @@ class HistoryDialog(QDialog):
         layout.addLayout(header)
         header.addWidget(QLabel("다운로드 기록", objectName="panelTitle"))
         header.addStretch()
+        self.consent = QPushButton("파일 경로도 기록")
+        self.consent.setToolTip("앞으로 완료되는 항목의 실제 파일명을 이 기기에 보관합니다.")
+        self.consent.clicked.connect(self._enable_paths)
+        header.addWidget(self.consent)
         self.toggle = QPushButton(objectName="historyToggle")
         self.toggle.clicked.connect(self._toggle)
         header.addWidget(self.toggle)
-        disclosure = QLabel("기록을 켠 뒤 끝난 다운로드의 제목, 시각, 결과, 출력 형식, 저장 폴더를 이 기기에만 최대 100개 보관합니다. 주소와 오류 내용은 저장하지 않습니다.", objectName="hint")
+        disclosure = QLabel("기록을 켜면 끝난 작업의 제목, 시각, 결과, 형식과 이 기기의 저장 경로(파일명 포함)를 최대 100개 보관합니다. 원본 주소와 오류 내용은 저장하지 않습니다.", objectName="hint")
         disclosure.setWordWrap(True)
         layout.addWidget(disclosure)
         self.summary = QLabel(objectName="fieldLabel")
@@ -112,17 +122,22 @@ class HistoryDialog(QDialog):
         item.setData(Qt.UserRole, row)
         self.list.insertItem(index, item)
 
-    def record(self, job: DownloadJob, title: str, status: str):
+    def record(self, job: DownloadJob, title: str, status: str, *, result_path="", result_kind=""):
         if not self.enabled or status not in _STATUS:
             return
         fmt = job.output_format
         if fmt not in _FORMATS:
             return
         title = title.strip()
-        if not title or (job.url and job.url.strip() in title) or _LINK.search(title):
+        private_title = not title or (job.url and job.url.strip() in title) or _LINK.search(title)
+        if private_title:
             title = f"{fmt.upper()} 다운로드"
         row = {"title": " ".join(title.split())[:300], "timestamp": datetime.now(timezone.utc).isoformat(),
                "status": status, "format": fmt, "destination": job.outdir if _local_dir(job.outdir) else ""}
+        if self.remember_paths and not private_title and status == "done" and result_kind in ("file", "directory") and inside_folder(result_path, row["destination"]):
+            relative = os.path.relpath(result_path, row["destination"])
+            if not _LINK.search(os.path.splitext(relative)[0]) and not any(c in relative for c in "?#="):
+                row.update(result_path=result_path, result_kind=result_kind)
         self._insert(0, row)
         if self.list.count() > _LIMIT:
             self.list.takeItem(_LIMIT)
@@ -131,6 +146,7 @@ class HistoryDialog(QDialog):
     def _refresh(self):
         count = self.list.count()
         self.toggle.setText("기록 끄기" if self.enabled else "기록 켜기")
+        self.consent.setVisible(self.enabled and not self.remember_paths)
         self.summary.setText((f"최근 기록 {count}개 · 최신순" if count else "아직 기록된 다운로드가 없습니다.")
                              if self.enabled else "기록 꺼짐 · 다운로드 결과를 보관하지 않습니다.")
         self.clear.setEnabled(bool(count))
@@ -141,6 +157,7 @@ class HistoryDialog(QDialog):
         single = len(items) == 1
         self.details.setEnabled(single)
         self.folder.setEnabled(single and bool(items[0].data(Qt.UserRole)["destination"]))
+        self.folder.setText(result_label(items[0].data(Qt.UserRole).get("result_kind")) if single else "저장 위치")
         self.remove.setEnabled(bool(items))
 
     def _save(self):
@@ -161,11 +178,18 @@ class HistoryDialog(QDialog):
         box.exec()
         return box.clickedButton() == proceed
 
+    def _enable_paths(self):
+        self.remember_paths = True
+        self.settings.setValue(_PATHS, True)
+        self._refresh()
+
     def _toggle(self):
         if self.enabled and not self._confirm("다운로드 기록 끄기", "기록을 끄면 보관한 기록을 모두 지웁니다. 다운로드한 파일은 그대로 유지됩니다.", "모두 지우고 끄기"):
             return
         self.enabled = not self.enabled
         self.settings.setValue(_ENABLED, self.enabled)
+        self.remember_paths = self.enabled
+        self.settings.setValue(_PATHS, self.remember_paths)
         self.list.clear()
         self._save()
 
@@ -184,9 +208,8 @@ class HistoryDialog(QDialog):
     def _folder(self):
         items = self.list.selectedItems()
         if len(items) == 1:
-            path = items[0].data(Qt.UserRole)["destination"]
-            if not os.path.isdir(path) or not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
-                QMessageBox.information(self, "저장 폴더", "저장 폴더를 찾거나 열 수 없습니다.")
+            row = items[0].data(Qt.UserRole)
+            reveal_output(self, row.get("result_path", ""), row["destination"], row.get("result_kind", ""))
 
     def _remove(self):
         items = self.list.selectedItems()

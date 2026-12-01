@@ -77,7 +77,7 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual(rows[0]["format"], "flac")
         for secret in ("sensitive", "example.org", "secret", "private.invalid", "key=", "cookie", "proxy"):
             self.assertNotIn(secret, raw)
-        with patch("dawn.history.QDesktopServices.openUrl") as open_url:
+        with patch("PySide6.QtGui.QDesktopServices.openUrl") as open_url:
             second = self.open_dialog()
             second.open()
             self.app.processEvents()
@@ -120,6 +120,30 @@ class HistoryTest(unittest.TestCase):
         d.settings.sync()
         self.assertFalse(self.open_dialog().enabled)
         self.assertFalse(d.settings.contains("history/resultsV1"))
+
+    def test_upgrade_does_not_expand_history_until_consented_and_restores_exact_result(self):
+        self.dialog.settings.setValue("history/enabled", True)
+        self.dialog.settings.sync()
+        d = self.open_dialog()
+        file = self.root / "강의, 1.flac"
+        file.touch()
+        args = {"result_path": str(file), "result_kind": "file"}
+        d.record(self.job, "강의 1", "done", **args)
+        self.assertNotIn("result_path", d.list.item(0).data(Qt.UserRole))
+        d.consent.click()
+        d.record(self.job, "강의 1", "done", **args)
+        d.record(self.job, self.job.url, "done", **args)
+        d.settings.sync()
+        other = self.open_dialog()
+        self.assertNotIn("result_path", other.list.item(0).data(Qt.UserRole))
+        other.list.setCurrentRow(1)
+        with patch("dawn.results._select_file", return_value=True) as reveal:
+            other.folder.click()
+            reveal.assert_called_once_with(str(file))
+        other.list.setCurrentRow(2)
+        with patch("PySide6.QtGui.QDesktopServices.openUrl", return_value=True) as open_dir:
+            other.folder.click()
+            self.assertEqual(Path(open_dir.call_args.args[0].toLocalFile()), self.root)
 
     def test_malformed_or_unknown_rows_are_ignored(self):
         settings = self.dialog.settings

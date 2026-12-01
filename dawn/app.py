@@ -2,10 +2,8 @@
 from __future__ import annotations
 
 import os
-import queue
 import re
 import sys
-import threading
 from collections import Counter
 from dataclasses import replace
 
@@ -18,17 +16,15 @@ from PySide6.QtCore import (
     QSize,
     QStandardPaths,
     Qt,
-    QThread,
     QTimer,
     QUrl,
     Signal,
     Slot,
 )
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut, QTextCursor
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
-    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -57,37 +53,15 @@ from PySide6.QtWidgets import (
 )
 
 from .bypass import bypass_supported, find_bypass_engine, shutdown_bypass
-from .downloader import CookieConfig, DownloadJob, run_job
+from .downloader import CookieConfig, DownloadJob
 from .history import HistoryDialog
-from .theme import ACCENT, DEEP, EDGE, INK, MUTED, STYLESHEET, WHITE, glyph
+from .presets import AUDIO_QUALITIES, VIDEO_QUALITIES, Preset, PresetButton
+from .queueing import JobQueueList, Worker
+from .recovery import LoginFields, RetryDialog, recovery_advice
+from .results import result_label, reveal_output
+from .theme import ACCENT, DEEP, EDGE, INK, STYLESHEET, WHITE, Dropdown, glyph
 
 APP_NAME = "Dawn"
-BROWSERS = [
-    ("사용 안 함", None),
-    ("Chrome", "chrome"),
-    ("Edge", "edge"),
-    ("Firefox", "firefox"),
-    ("Safari", "safari"),
-    ("Brave", "brave"),
-    ("Opera", "opera"),
-    ("Vivaldi", "vivaldi"),
-    ("Whale", "whale"),
-]
-VIDEO_QUALITIES = [
-    ("최고 화질", "best"),
-    ("1080p", "1080"),
-    ("720p", "720"),
-    ("480p", "480"),
-]
-AUDIO_QUALITIES = [
-    ("MP3 · 최고 음질 (VBR)", "mp3:0"),
-    ("MP3 · 320 kbps", "mp3:320"),
-    ("MP3 · 192 kbps", "mp3:192"),
-    ("MP3 · 128 kbps", "mp3:128"),
-    ("M4A/AAC · 최고 음질", "m4a:0"),
-    ("M4A/AAC · 256 kbps", "m4a:256"),
-    ("FLAC · 무손실", "flac:0"),
-]
 URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 PLAYLIST_RE = re.compile(r"[?&]list=", re.IGNORECASE)
 
@@ -194,19 +168,6 @@ class LinkInput(QPlainTextEdit):
         return True
 
 
-class Dropdown(QComboBox):
-    """Draw a visible disclosure arrow independently of the native theme."""
-
-    def paintEvent(self, event) -> None:
-        super().paintEvent(event)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(QPen(QColor(MUTED), 1.5))
-        x, y = self.width() - 16, self.height() // 2
-        painter.drawLine(x - 4, y - 2, x, y + 2)
-        painter.drawLine(x, y + 2, x + 4, y - 2)
-
-
 class OptionCheckBox(QCheckBox):
     """Keep native checkbox behavior with a consistent, high-contrast indicator."""
 
@@ -249,84 +210,6 @@ class ElidedLabel(QLabel):
                                   self.isEnabled(), text, self.foregroundRole())
 
 # ---------------------------------------------------------------------------
-# Worker thread: FIFO dispatch with bounded parallel downloads.
-# ---------------------------------------------------------------------------
-
-class Worker(QThread):
-    progressed = Signal(int, dict)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.q: "queue.Queue" = queue.Queue()
-        self._cancels = {}
-        self._lock = threading.Lock()
-        self.max_parallel = 2
-        self._running = 0
-        self._cv = threading.Condition()
-        from concurrent.futures import ThreadPoolExecutor
-
-        self._pool = ThreadPoolExecutor(max_workers=8)
-
-    def add(self, job_id: int, job: DownloadJob) -> None:
-        ev = threading.Event()
-        with self._lock:
-            self._cancels[job_id] = ev
-        self.q.put((job_id, job, ev))
-
-    def cancel(self, job_id: int) -> None:
-        with self._lock:
-            ev = self._cancels.get(job_id)
-        if ev:
-            ev.set()
-
-    def stop(self) -> None:
-        with self._lock:
-            for ev in self._cancels.values():
-                ev.set()
-        self.q.put(None)
-
-    def run(self) -> None:
-        while True:
-            item = self.q.get()
-            if item is None:
-                self._pool.shutdown(wait=True)
-                return
-            with self._cv:
-                while self._running >= self.max_parallel:
-                    self._cv.wait()
-                self._running += 1
-            self._pool.submit(self._run_one, *item)
-
-    def _run_one(self, job_id: int, job: DownloadJob, ev: threading.Event) -> None:
-        import time
-
-        last_emit = 0.0
-
-        def emit(d: dict) -> None:
-            nonlocal last_emit
-            if d.get("event") == "progress" and d.get("phase") != "postprocess":
-                now = time.monotonic()
-                if (d.get("fraction") or 0) < 1.0 and now - last_emit < 0.08:
-                    return
-                last_emit = now
-            self.progressed.emit(job_id, d)
-
-        try:
-            if ev.is_set():
-                emit({"event": "cancelled"})
-            else:
-                run_job(job, emit, ev)
-        finally:
-            # The UI can already have retried after receiving the terminal event.
-            with self._lock:
-                if self._cancels.get(job_id) is ev:
-                    del self._cancels[job_id]
-            with self._cv:
-                self._running -= 1
-                self._cv.notify()
-
-
-# ---------------------------------------------------------------------------
 # One row = one download job
 # ---------------------------------------------------------------------------
 
@@ -340,12 +223,14 @@ def _label(text: str, role: str, *, wrap: bool = False) -> QLabel:
 class JobRow(QFrame):
     cancelRequested = Signal()
     retryRequested = Signal()
+    editRetryRequested = Signal(str)
 
     def __init__(self, job: DownloadJob, parent=None):
         super().__init__(parent)
         self.setObjectName("jobRow")
         self.job = job
         self.output_format = job.output_format.upper()
+        self.result_path = self.result_kind = ""
 
         self.icon = QLabel(self.output_format)
         self.icon.setObjectName("mediaBadge")
@@ -361,9 +246,9 @@ class JobRow(QFrame):
         self.retry_btn.setMinimumHeight(32)
         self.retry_btn.setToolTip("같은 설정으로 다시 다운로드")
         self.retry_btn.clicked.connect(self.retryRequested)
-        self.folder_btn = QPushButton("폴더 열기")
+        self.folder_btn = QPushButton()
         self.folder_btn.setMinimumHeight(32)
-        self.folder_btn.setToolTip("저장 폴더 열기")
+        self.folder_btn.setAccessibleName("다운로드 결과 위치 보기")
         self.detail_btn = QPushButton("오류 보기")
         self.detail_btn.setObjectName("textBtn")
         self.detail_btn.clicked.connect(self._show_error)
@@ -396,19 +281,27 @@ class JobRow(QFrame):
         lay.addLayout(top)
         lay.addWidget(self.bar)
 
-        self.folder_btn.clicked.connect(self._open_folder)
+        self.folder_btn.clicked.connect(self.show_result)
         self.set_state("wait")
 
-    def _open_folder(self) -> None:
-        QDesktopServices.openUrl(QUrl.fromLocalFile(self.job.outdir))
+    def show_result(self) -> None:
+        if self.status in ("done", "skipped"):
+            reveal_output(self, self.result_path, self.job.outdir, self.result_kind)
 
     def _show_error(self) -> None:
         box = QMessageBox(self)
         box.setWindowTitle("다운로드 오류")
         box.setTextFormat(Qt.PlainText)
+        kind, action, hint = recovery_advice(self.toolTip(), self.error_category)
         box.setText(self.status_lbl.text())
         box.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
+        box.setInformativeText(hint)
+        edit = box.addButton(action + "…", QMessageBox.ActionRole)
+        close = box.addButton("닫기", QMessageBox.RejectRole)
+        box.setDefaultButton(close)
         box.exec()
+        if box.clickedButton() is edit:
+            self.editRetryRequested.emit(kind)
 
     def set_state(self, status: str, detail: str = "") -> None:
         self.status = status
@@ -422,6 +315,7 @@ class JobRow(QFrame):
         if status in ("extract", "postprocess"):
             self.bar.setRange(0, 0)  # indeterminate while preparing/converting
         elif status == "wait":
+            self.result_path = self.result_kind = ""
             self.bar.setRange(0, 100)
             self.bar.setValue(0)
             self.cancel_btn.setEnabled(True)
@@ -434,6 +328,7 @@ class JobRow(QFrame):
             self.cancel_btn.hide()
             self.retry_btn.setText("다시 받기" if status == "skipped" else "다시 시도")
             self.retry_btn.setVisible(status in ("error", "cancelled", "skipped"))
+            self.folder_btn.setText(result_label(self.result_kind))
             self.folder_btn.setVisible(status in ("done", "skipped"))
             self.bar.setRange(0, 100)
             self.bar.setValue(100 if status == "done" else 0)
@@ -485,7 +380,9 @@ class MainWindow(QMainWindow):
         self._auto_timer.timeout.connect(self.enqueue)
 
         self.worker = Worker(self)
-        self.worker.progressed.connect(self._on_progress)
+        self.worker.progressed.connect(self._on_progress, Qt.QueuedConnection)
+        self._closing = False
+        self.worker.finished.connect(self._finish_close)
         self.worker.start()
 
         self._build_ui()
@@ -577,7 +474,14 @@ class MainWindow(QMainWindow):
         body = QVBoxLayout(panel)
         body.setContentsMargins(18, 16, 18, 16)
         body.setSpacing(8)
-        body.addWidget(_label("새 다운로드", "panelTitle"))
+        header = QHBoxLayout()
+        header.addWidget(_label("새 다운로드", "panelTitle"))
+        header.addStretch()
+        self.presets = PresetButton(self.settings, self._current_preset, panel)
+        self.presets.applied.connect(self._apply_preset)
+        self.presets.menu().aboutToShow.connect(self._auto_timer.stop)
+        header.addWidget(self.presets)
+        body.addLayout(header)
         entry = QHBoxLayout()
         link_label = _label("다운로드 링크", "fieldLabel")
         entry.addWidget(link_label)
@@ -698,6 +602,11 @@ class MainWindow(QMainWindow):
         self.manage_menu = QMenu(self.manage_btn)
         self.manage_btn.setMenu(self.manage_menu)
         header.addWidget(self.manage_btn)
+        self.pause_action = self.manage_menu.addAction("대기열 멈춤")
+        self.pause_action.setCheckable(True)
+        self.pause_action.toggled.connect(self._pause_queue)
+        self.next_action = self.manage_menu.addAction("다음으로 받기")
+        self.manage_menu.addSeparator()
         self.select_visible_action = self.manage_menu.addAction("표시된 작업 모두 선택", self._select_visible)
         self.deselect_action = self.manage_menu.addAction("선택 해제")
         self.manage_menu.addSeparator()
@@ -706,6 +615,7 @@ class MainWindow(QMainWindow):
         self.remove_action = self.manage_menu.addAction("선택한 종료 작업 목록에서 제거", lambda: self._manage("remove"))
         self.manage_menu.addSeparator()
         self.clear_action = self.manage_menu.addAction("목록 전체의 완료·건너뜀·취소 정리", lambda: self._manage("clear"))
+        self.manage_menu.aboutToShow.connect(self._update_selection)
         body.addLayout(header)
 
         tools = QHBoxLayout()
@@ -720,7 +630,14 @@ class MainWindow(QMainWindow):
         tools.addWidget(self.status_filter)
         body.addLayout(tools)
 
-        self.list = QListWidget()
+        self.resume_btn = QPushButton("대기열 멈춤 · 계속 받기")
+        self.resume_btn.setObjectName("pasteBtn")
+        self.resume_btn.setToolTip("이미 시작한 작업은 계속됩니다. 눌러서 대기 중인 작업을 다시 시작하세요.")
+        self.resume_btn.clicked.connect(lambda: self.pause_action.setChecked(False))
+        self.resume_btn.hide()
+        body.addWidget(self.resume_btn)
+        self.list = JobQueueList(self.worker)
+        self.next_action.triggered.connect(self.list.prioritize_selected)
         self.list.setAccessibleName("다운로드 작업")
         self.list.setSelectionMode(QListWidget.ExtendedSelection)
         self.list.itemSelectionChanged.connect(self._update_selection)
@@ -729,7 +646,7 @@ class MainWindow(QMainWindow):
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
         self.list.setResizeMode(QListWidget.Adjust)
-        self.list.itemDoubleClicked.connect(self._open_row_folder)
+        self.list.itemDoubleClicked.connect(lambda item: self.list.itemWidget(item).show_result())
         self.stack = QStackedWidget()
         empty = QWidget()
         center = QVBoxLayout(empty)
@@ -858,27 +775,8 @@ class MainWindow(QMainWindow):
         download.addStretch()
 
         login = page("로그인")
-        cookie_lbl = QLabel("로그인·성인 인증이 필요한 콘텐츠에만 설정하세요.\n로그인한 브라우저를 선택하고, 다운로드 중에는 종료해 주세요.")
-        cookie_lbl.setWordWrap(True)
-        cookie_lbl.setObjectName("hint")
-        login.addWidget(cookie_lbl)
-        login.addWidget(QLabel("쿠키를 가져올 브라우저"))
-        self.browser_combo = Dropdown()
-        self.browser_combo.setAccessibleName("로그인된 브라우저")
-        for label, browser in BROWSERS:
-            self.browser_combo.addItem(label, browser)
-        login.addWidget(self.browser_combo)
-        login.addWidget(QLabel("또는 cookies.txt 파일"))
-        cookie_row = QHBoxLayout()
-        self.cookie_file_edit = QLineEdit()
-        self.cookie_file_edit.setPlaceholderText("선택 안 함")
-        self.cookie_file_edit.setAccessibleName("쿠키 파일 경로")
-        self.cookie_file_edit.setClearButtonEnabled(True)
-        cookie_btn = QPushButton("찾기")
-        cookie_btn.clicked.connect(self._pick_cookie_file)
-        cookie_row.addWidget(self.cookie_file_edit, 1)
-        cookie_row.addWidget(cookie_btn)
-        login.addLayout(cookie_row)
+        self.login = LoginFields()
+        login.addWidget(self.login)
         login.addStretch()
 
         network = page("네트워크")
@@ -923,11 +821,8 @@ class MainWindow(QMainWindow):
         self.folder_edit.setText(self.settings.value("outdir", "") or default_dir)
         self.parallel_combo.setCurrentIndex(max(0, min(3, int(self.settings.value("parallel", 2)) - 1)))
         self.worker.max_parallel = self.parallel_combo.currentData()
-        bi = self.settings.value("cookie_browser", "")
-        for i in range(self.browser_combo.count()):
-            if (self.browser_combo.itemData(i) or "") == bi:
-                self.browser_combo.setCurrentIndex(i)
-        self.cookie_file_edit.setText(self.settings.value("cookie_file", ""))
+        self.login.set_config(CookieConfig(self.settings.value("cookie_browser", "") or None,
+                                           self.settings.value("cookie_file", "") or None))
         self.playlist_chk.setChecked(self.settings.value("playlist", False, type=bool))
         self.proxy_edit.setText(self.settings.value("proxy", ""))
         self.geo_chk.setChecked(self.settings.value("geo_bypass", False, type=bool))
@@ -949,8 +844,9 @@ class MainWindow(QMainWindow):
         self.settings.setValue("mode", self._mode)
         key = "vquality" if self._mode == "video" else "aquality"
         self.settings.setValue(key, self.quality_combo.currentData())
-        self.settings.setValue("cookie_browser", self.browser_combo.currentData() or "")
-        self.settings.setValue("cookie_file", self.cookie_file_edit.text())
+        cookies = self.login.config()
+        self.settings.setValue("cookie_browser", cookies.browser or "")
+        self.settings.setValue("cookie_file", cookies.cookie_file or "")
         self.settings.setValue("playlist", self.playlist_chk.isChecked())
         self.settings.setValue("auto_start", self.auto_chk.isChecked())
         self.settings.setValue("proxy", self.proxy_edit.text())
@@ -987,6 +883,18 @@ class MainWindow(QMainWindow):
         index = self.quality_combo.findData(self.settings.value(key, items[0][1]))
         self.quality_combo.setCurrentIndex(max(0, index))
 
+    def _current_preset(self) -> Preset:
+        return Preset(self._mode, self.quality_combo.currentData(), self.subs_chk.isChecked(), self.folder_edit.text())
+
+    def _apply_preset(self, preset: Preset) -> None:
+        self._auto_timer.stop()
+        self._set_mode(preset.mode)
+        self.quality_combo.setCurrentIndex(self.quality_combo.findData(preset.quality))
+        self.subs_chk.setChecked(preset.subtitles)
+        self.folder_edit.setText(preset.outdir)
+        self._update_options_hint()
+        self.feedback_lbl.setText("프리셋을 적용했어요. 링크와 진행 중인 작업은 그대로입니다.")
+
     def _show_settings(self) -> None:
         self._auto_timer.stop()
         if self.dpi_chk is not None:
@@ -1022,7 +930,7 @@ class MainWindow(QMainWindow):
             options.append("자막 저장")
         if self.sec_start.text() or self.sec_end.text():
             options.append(f"구간 {self.sec_start.text() or '0:00'} ~ {self.sec_end.text() or '끝'}")
-        if self.browser_combo.currentData() or self.cookie_file_edit.text():
+        if self.login.browser.currentData() or self.login.file.text().strip():
             options.append("로그인 쿠키 사용")
         if self.dpi_chk is not None and self.dpi_chk.isChecked():
             options.append("SpoofDPI 사용")
@@ -1063,13 +971,6 @@ class MainWindow(QMainWindow):
         if d:
             self.folder_edit.setText(d)
 
-    def _pick_cookie_file(self) -> None:
-        f, _ = QFileDialog.getOpenFileName(
-            self, "cookies.txt 선택", "", "Cookie 파일 (*.txt);;모든 파일 (*)"
-        )
-        if f:
-            self.cookie_file_edit.setText(f)
-
     def enqueue(self) -> None:
         self._auto_timer.stop()
         if not self._input_urls:
@@ -1090,12 +991,6 @@ class MainWindow(QMainWindow):
             if self._url_active((url, *output), reveal=from_editor):
                 active.append(url)
                 continue
-            if not added:
-                try:
-                    os.makedirs(outdir, exist_ok=True)
-                except OSError:
-                    self.feedback_lbl.setText("저장 폴더를 만들 수 없어요. 저장 위치를 변경한 뒤 다시 시작하세요.")
-                    return
             self._add_row(self._make_job(url, outdir))
             added += 1
         if added:
@@ -1124,10 +1019,7 @@ class MainWindow(QMainWindow):
             outdir=outdir,
             quality=codec_q[0],
             audio_codec=codec_q[1],
-            cookies=CookieConfig(
-                browser=self.browser_combo.currentData(),
-                cookie_file=self.cookie_file_edit.text().strip() or None,
-            ),
+            cookies=self.login.config(),
             playlist=self._resolve_playlist(url),
             proxy=None if bypass else self.proxy_edit.text().strip() or None,
             dpi_bypass=bypass,
@@ -1216,6 +1108,11 @@ class MainWindow(QMainWindow):
                 return True
         return False
 
+    def _pause_queue(self, paused: bool) -> None:
+        self.worker.set_paused(paused)
+        self.pause_action.setText("대기열 계속 받기" if paused else "대기열 멈춤")
+        self.resume_btn.setVisible(paused)
+
     def _select_visible(self) -> None:
         selection = QItemSelection()
         start = None
@@ -1249,6 +1146,7 @@ class MainWindow(QMainWindow):
             counts[row.status] += 1
             cancellable += row.status in ACTIVE_STATES and row.cancel_btn.isEnabled()
         self.selection_lbl.setText(f"선택 {selected}개")
+        self._count_action(self.next_action, self.list.selected_pending_count())
         self._count_action(self.deselect_action, selected)
         self._count_action(self.cancel_action, cancellable)
         self._count_action(self.retry_action, sum(counts[s] for s in RETRYABLE_STATES))
@@ -1274,6 +1172,7 @@ class MainWindow(QMainWindow):
                 if key not in active:
                     active.add(key)
                     self._start_retry(jid, row)
+            self.list.sync_pending_order()
             self._update_summary()
             return
 
@@ -1306,7 +1205,7 @@ class MainWindow(QMainWindow):
 
     def _update_summary(self) -> None:
         counts = Counter(row.status for _, row in self._rows.values())
-        groups = (("진행", sum(counts[state] for state in ACTIVE_STATES)), ("완료", counts["done"]),
+        groups = (("대기", counts["wait"]), ("진행", sum(counts[s] for s in ACTIVE_STATES if s != "wait")), ("완료", counts["done"]),
                   ("실패", counts["error"]), ("취소", counts["cancelled"]), ("건너뜀", counts["skipped"]))
         total = len(self._rows)
         self.count_badge.setText(str(total))
@@ -1318,6 +1217,7 @@ class MainWindow(QMainWindow):
     def _filter_queue(self) -> None:
         query = self.search_edit.text().strip().casefold()
         states = QUEUE_FILTERS[self.status_filter.currentIndex()][1]
+        self.list.allow_reorder = not (query or states)
         visible = 0
         with QSignalBlocker(self.list):
             for item, row in self._rows.values():
@@ -1346,12 +1246,14 @@ class MainWindow(QMainWindow):
         self._next_id += 1
         row = JobRow(job)
         item = QListWidgetItem()
+        item.setData(Qt.UserRole, job_id)
         self.list.addItem(item)
         self.list.setItemWidget(item, row)
         row.ensurePolished()
         item.setSizeHint(QSize(0, row.sizeHint().height()))
         row.cancelRequested.connect(lambda jid=job_id: self._cancel(jid))
         row.retryRequested.connect(lambda jid=job_id: self._retry(jid))
+        row.editRetryRequested.connect(lambda kind, jid=job_id: self._edit_retry(jid, kind))
         self._rows[job_id] = (item, row)
         self.worker.add(job_id, job)
 
@@ -1364,6 +1266,26 @@ class MainWindow(QMainWindow):
             self.feedback_lbl.setText("같은 링크·형식의 작업이 이미 진행 중이에요.")
             return
         self._start_retry(job_id, row)
+        self.list.sync_pending_order()
+        self._update_summary()
+
+    def _edit_retry(self, job_id: int, kind: str) -> None:
+        item, row = self._rows[job_id]
+        if item.isHidden() or row.status != "error":
+            return
+        dialog = RetryDialog(row.job, kind, self)
+        try:
+            if dialog.exec() != QDialog.Accepted:
+                return
+            job = dialog.updated_job()
+        finally:
+            dialog.deleteLater()
+        if self._url_active(_job_key(job)):
+            QMessageBox.information(self, "재시도", "같은 링크·형식·저장 위치의 작업이 이미 진행 중입니다.")
+            return
+        row.job = job
+        self._start_retry(job_id, row)
+        self.list.sync_pending_order()
         self._update_summary()
 
     def _start_retry(self, job_id: int, row: JobRow) -> None:
@@ -1382,11 +1304,6 @@ class MainWindow(QMainWindow):
         self.worker.cancel(job_id)
         row.cancel_btn.setEnabled(False)
         row.cancel_btn.setText("취소 중")
-
-    def _open_row_folder(self, item: QListWidgetItem) -> None:
-        row = self.list.itemWidget(item)
-        if isinstance(row, JobRow):
-            row._open_folder()
 
     # ----- drag & drop -----
 
@@ -1418,6 +1335,7 @@ class MainWindow(QMainWindow):
         if not pair or pair[1].status in TERMINAL_STATES:
             return
         _, row = pair
+        was_waiting = row.status == "wait"
         ev = d.get("event")
         title = d.get("title")
         if title and title != row.title.text():
@@ -1442,13 +1360,19 @@ class MainWindow(QMainWindow):
             if ev == "error":
                 detail = detail or "다운로드하지 못했어요. 다시 시도해 주세요."
                 row.setToolTip(detail)
+                row.error_category = d.get("recovery")
+            row.result_path = d.get("result_path", "")
+            row.result_kind = d.get("result_kind", "")
             row.set_state(ev, detail)
-            self.history.record(row.job, row.title.text(), ev)
+            self.history.record(row.job, row.title.text(), ev, result_path=row.result_path, result_kind=row.result_kind)
             if ev == "done":
                 self._notify_done(row.title.text())
             self._update_summary()
+            return
         elif ev == "warn":
             row.setToolTip(d.get("message") or "")
+        if was_waiting and row.status != "wait":
+            self._update_summary()
 
     def _set_thumb(self, row: JobRow, data: bytes) -> None:
         """Decode artwork already fetched through the job's network route."""
@@ -1464,13 +1388,23 @@ class MainWindow(QMainWindow):
 
     # ----- lifecycle -----
 
+    def _finish_close(self):
+        if self._closing and self.isVisible():
+            self.close()
+
     def closeEvent(self, e) -> None:
-        self._save_settings()
-        self.worker.stop()
-        shutdown_bypass()
-        if not self.worker.wait(3000):
-            self.worker.terminate()
-            self.worker.wait(1000)
+        if not self._closing:
+            self._closing = True
+            self._auto_timer.stop()
+            self._clip_timer.stop()
+            self._save_settings()
+            self.worker.stop()
+            shutdown_bypass()
+        if self.worker.isRunning() and not self.worker.wait(250):
+            self.setWindowTitle("Dawn — 작업 종료 중…")
+            self.setEnabled(False)
+            e.ignore()
+            return
         super().closeEvent(e)
 
 

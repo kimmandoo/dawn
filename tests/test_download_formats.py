@@ -37,6 +37,11 @@ class DownloadFormatsTest(unittest.TestCase):
             '<video src="sample.mp4" poster="cover.jpg"></video></body></html>',
             encoding="utf-8",
         )
+        (source / "lessons.html").write_text(
+            '<html><head><title>Lesson collection</title></head><body>'
+            '<video src="sample.mp4?part=1"></video><video src="sample.mp4?part=2"></video></body></html>',
+            encoding="utf-8",
+        )
         cls.requests = collections.Counter()
         class Handler(http.server.SimpleHTTPRequestHandler):
             def do_GET(self):
@@ -89,13 +94,16 @@ class DownloadFormatsTest(unittest.TestCase):
         self.assertEqual(hashlib.sha256(audio.read_bytes()).digest(), before)
 
     def test_audio_conversion_preserves_previously_saved_video(self):
-        self.download(self.job)
+        video_result = self.download(self.job)[-1]
         video = self.output / "sample.mp4"
+        self.assertEqual((video_result["result_kind"], video_result["result_path"]), ("file", str(video)))
         before = hashlib.sha256(video.read_bytes()).digest()
         for codec in ("mp3", "m4a", "flac"):
             with self.subTest(codec=codec):
-                self.download(replace(self.job, mode="audio", audio_codec=codec, quality="0"))
-                self.assertTrue((self.output / f"sample.{codec}").is_file())
+                result = self.download(replace(self.job, mode="audio", audio_codec=codec, quality="0"))[-1]
+                actual = self.output / f"sample.{codec}"
+                self.assertTrue(actual.is_file())
+                self.assertEqual((result["result_kind"], result["result_path"]), ("file", str(actual)))
                 self.assertEqual(hashlib.sha256(video.read_bytes()).digest(), before)
 
     def test_audio_and_video_can_download_concurrently(self):
@@ -112,7 +120,8 @@ class DownloadFormatsTest(unittest.TestCase):
     def test_same_format_reports_skip_and_explicit_redownload_fetches_media(self):
         audio = replace(self.job, mode="audio", quality="0")
         self.download(audio)
-        self.download(audio, terminal="skipped")
+        skipped = self.download(audio, terminal="skipped")[-1]
+        self.assertNotIn("result_path", skipped)
         before = self.requests["/sample.mp4"]
         self.download(replace(audio, dedup=False))
         self.assertGreater(self.requests["/sample.mp4"], before)
@@ -123,6 +132,14 @@ class DownloadFormatsTest(unittest.TestCase):
         self.assertEqual(self.requests["/cover.jpg"], 1)
         audio = MP3(next(self.output.glob("*.mp3")))
         self.assertEqual(audio.tags.getall("APIC")[0].mime, "image/jpeg")
+
+    def test_playlist_reveals_actual_directory_instead_of_first_video(self):
+        result = self.download(replace(self.job, url=self.base_url + "/lessons.html", playlist=True, dedup=False))[-1]
+        files = list(self.output.rglob("*.mp4"))
+        self.assertEqual(len(files), 2)
+        self.assertNotEqual(files[0].parent, self.output)
+        self.assertEqual({str(path.parent) for path in files}, {result["result_path"]})
+        self.assertEqual(result["result_kind"], "directory")
 
     def test_cli_download_succeeds_with_legacy_console_encoding(self):
         result = subprocess.run(
