@@ -525,6 +525,10 @@ def run_job(
                 job = replace(job, proxy=detect_local_proxy())
             if cancel.is_set():
                 raise Cancelled()
+            # yt-dlp chooses a range/merge downloader before it has a YoutubeDL
+            # instance. Its CLI sets this same context-local discovery path.
+            location = FFmpegPostProcessor._ffmpeg_location
+            connections.callback(location.reset, location.set(_FFMPEG_EXE))
             result = _try_download(job, progress, [progress_hook], [pp_hook], cancel, tempdir)
         progress(result)
     except Cancelled:

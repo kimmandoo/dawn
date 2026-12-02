@@ -259,6 +259,17 @@ class DownloadFormatsTest(unittest.TestCase):
                     self.assertIn("00:00:00,000 --> 00:00:00,150\nLeft", srt)
                     self.assertIn(f"00:00:00,250 --> 00:00:{end}\nRight", srt)
 
+    def test_cli_clip_needs_no_system_ffmpeg(self):
+        with tempfile.TemporaryDirectory() as empty_path:
+            cli = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve().parents[1] / "main.py"), "--selftest",
+                 self.job.url, "--outdir", str(self.output), "--start", "0.25", "--end", "0.75"],
+                env={**os.environ, "PATH": empty_path}, capture_output=True, encoding="utf-8", timeout=30,
+            )
+        self.assertEqual(cli.returncode, 0, cli.stdout + cli.stderr)
+        clip, = self.output.glob("*.mp3")
+        self.assertAlmostEqual(MP3(clip).info.length, .5, delta=.1)
+
     def test_empty_clip_fails_without_archiving_or_replacing_media(self):
         job = replace(self.job, mode="audio", section=(5, None))
         for _ in range(2):
