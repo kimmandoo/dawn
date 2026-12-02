@@ -117,11 +117,10 @@ def main() -> int:
         thread.start()
         try:
             command = [sys.executable, str(root / "main.py")] if args.source else [str(executable)]
-            command += ["--selftest", f"http://127.0.0.1:{server.server_port}/watch.html",
-                        "--outdir", str(outdir), "--formats", *AUDIO_FORMATS]
+            command += ["--selftest", f"http://127.0.0.1:{server.server_port}/watch.html", "--outdir", str(outdir)]
             if args.dpi_bypass:
                 command.append("--dpi-bypass")
-            result = subprocess.run(command, cwd=workdir, timeout=120, stdout=sys.stdout, stderr=sys.stderr)
+            result = subprocess.run([*command, "--formats", *AUDIO_FORMATS], cwd=workdir, timeout=120, stdout=sys.stdout, stderr=sys.stderr)
             if result.returncode:
                 print(f"Download failed with exit code {result.returncode}", file=sys.stderr)
                 return 1
@@ -130,6 +129,16 @@ def main() -> int:
                 if len(paths) != 1:
                     raise ValueError(f"Expected one .{codec} in {outdir}, found {paths}")
                 _verify_audio(paths[0])
+            whole, = outdir.glob("*.mp3")
+            original = whole.read_bytes()
+            for section, expected in ((["--start", "1.25"], .75), (["--start", "1.25", "--end", "1.75"], .5)):
+                existing = set(outdir.glob("*.mp3"))
+                subprocess.run([*command, *section], cwd=workdir, timeout=90, check=True)
+                clip, = set(outdir.glob("*.mp3")) - existing
+                duration = MP3(clip).info.length
+                if abs(duration - expected) > .1 or whole.read_bytes() != original:
+                    raise ValueError(f"Clip duration is {duration:.3f}s (expected ~{expected}s), or the original changed")
+            print("Verified bounded/open-ended clip durations and original file preservation")
             print(("Source" if args.source else "Packaged") + " MP3/M4A/FLAC audio and cover verification passed"
                   + (" with DPI bypass" if args.dpi_bypass else ""))
             return 0

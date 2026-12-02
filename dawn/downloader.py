@@ -2,6 +2,7 @@
 audio extraction with square album-art embedding."""
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import threading
@@ -9,16 +10,22 @@ from tempfile import TemporaryDirectory
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from typing import Callable, Optional
+from urllib.parse import urldefrag, urlsplit
 
 import yt_dlp
 from mutagen import MutagenError
-from mutagen.mp4 import MP4, MP4Cover
+from mutagen.mp4 import MP4
 from yt_dlp.postprocessor.common import PostProcessor
-from yt_dlp.postprocessor.ffmpeg import FFmpegExtractAudioPP
+from yt_dlp.postprocessor.ffmpeg import (
+    FFmpegExtractAudioPP, FFmpegPostProcessor, FFmpegPostProcessorError, FFmpegVideoConvertorPP, FFmpegVideoRemuxerPP,
+)
+from yt_dlp.utils import DownloadError, locked_file
 
-from .artwork import select_cover, write_audio_tags
+from .artwork import select_cover, set_mp4_cover, write_audio_tags
 from .bypass import bypass_connection
+from .publish import PublishPP
 from .results import result_location
+from .sections import normalized_section, range_key
 
 def _find_ffmpeg() -> str:
     """Bundled imageio-ffmpeg binary; under PyInstaller it lands in
@@ -93,13 +100,9 @@ class DownloadJob:
 
 
 def _format_selector(quality: str) -> str:
-    if quality == "1080":
-        return "bv*[height<=1080]+ba/b[height<=1080]/b"
-    if quality == "720":
-        return "bv*[height<=720]+ba/b[height<=720]/b"
-    if quality == "480":
-        return "bv*[height<=480]+ba/b[height<=480]/b"
-    return "bv*+ba/b"
+    if quality in ("1080", "720", "480"):
+        return f"bv*[height<={quality}]+ba/b[height<={quality}]/b[height<=?{quality}]/bv[height<=?{quality}]"
+    return "bv*+ba/b/bv"
 
 
 class _NullLogger:
@@ -114,23 +117,103 @@ class _NullLogger:
 
 
 class _DownloadYDL(yt_dlp.YoutubeDL):
-    """Track archive skips without parsing logs; protect other output formats."""
+    def __init__(self, opts, job, cancel):
+        self.cancel = cancel
+        self.skip_saved = job.dedup
+        self.clip = range_key(job.section)
+        self.archive_skipped = False
+        self.last_error = self.file_binding = ""
+        super().__init__(opts)
 
-    archive_skipped = False
+    def dl(self, name, info, subtitle=False, test=False):
+        start = info.get("section_start")
+        if not start or not self.clip or subtitle or test:
+            return super().dl(name, info, subtitle, test)
+        previous_error = self.last_error
+        try:
+            result = super().dl(name, info)
+            if result[0] or "ffmpeg exited with code" not in self.last_error:
+                return result
+        except DownloadError as exc:
+            if "ffmpeg exited with code" not in str(exc):
+                raise
+        if self.cancel.is_set():
+            raise Cancelled()
+        # A server can ignore Range and let an input seek produce zero packets.
+        # For a bounded clip, read up to its end and seek on the output instead.
+        self.last_error = previous_error
+        end = info.get("section_end")
+        if end is not None:
+            args = self.params["external_downloader_args"]
+            self.params["external_downloader_args"] = {"ffmpeg_o": [*args["ffmpeg_o"], "-ss", str(start)]}
+            try:
+                return super().dl(name, {**info, "section_start": 0})
+            finally:
+                self.params["external_downloader_args"] = args
+        if info.get("is_live"):
+            raise DownloadError("실시간 방송은 끝 시간을 지정해서 구간을 저장하세요.")
+        # Open-ended VOD with unknown duration: make a seekable local input.
+        # Never resume from the header-only .part left by the failed seek.
+        with TemporaryDirectory(dir=os.path.dirname(name)) as tmp:
+            source = os.path.join(tmp, os.path.basename(name))
+            if info.get("requested_formats"):
+                self.params["external_downloader"] = "ffmpeg"  # Fetch and merge the selected streams.
+            try:
+                success, _ = super().dl(source, {**info, "section_start": None, "section_end": None})
+            finally:
+                self.params.pop("external_downloader", None)
+            if not success:
+                return False, True
+            if self.cancel.is_set():
+                raise Cancelled()
+            try:
+                FFmpegPostProcessor(self).real_run_ffmpeg(
+                    [(source, ["-ss", str(start)])], [(name, ["-abort_on", "empty_output_stream"])])
+            except FFmpegPostProcessorError as exc:
+                self.report_error(f"저장할 구간을 추출하지 못했어요: {exc}")
+                return False, True
+            return True, True
+
+    def trouble(self, message=None, tb=None, is_error=True):
+        if is_error and message:
+            self.last_error = str(message)
+        return super().trouble(message, tb, is_error)
+
+    def _make_archive_id(self, info_dict):
+        key = super()._make_archive_id(info_dict)
+        if not key:
+            return None
+        if key.startswith("generic "):
+            # GenericIE IDs are often just the basename, shared by unrelated URLs.
+            page = info_dict.get("webpage_url") or info_dict.get("url")
+            if not page:
+                return None
+            key = "generic " + hashlib.sha256(f"{key}\0{urldefrag(page).url}".encode()).hexdigest()
+        return f"{key} #clip:{self.clip}" if self.clip else key
 
     def in_download_archive(self, info_dict):
-        recorded = super().in_download_archive(info_dict)
-        if recorded:
-            self.archive_skipped = True
+        if not self.skip_saved or not self.archive:
+            return False
+        if self.clip:  # Old full-length aliases are never a match for a clip.
+            recorded = self._make_archive_id(info_dict) in self.archive
+        else:
+            recorded = super().in_download_archive(info_dict)
+        self.archive_skipped |= recorded
         return recorded
 
-    def existing_file(self, filepaths, *, default_overwrite=True):
-        final_ext = self.params.get("final_ext")
-        if not default_overwrite and final_ext in ("mp3", "m4a", "flac"):
-            # A saved MP4 belongs to the video job, not this audio conversion.
-            # Only reuse/overwrite the requested final audio format.
-            filepaths = (path for path in filepaths if path.endswith(f".{final_ext}"))
-        return super().existing_file(filepaths, default_overwrite=default_overwrite)
+    def record_download_archive(self, info_dict):
+        filename = self.params.get("download_archive")
+        binding, self.file_binding = self.file_binding, ""
+        if not filename or not binding:
+            return
+        key = self._make_archive_id(info_dict)
+        if not self.skip_saved and key not in self.archive:
+            return  # Disabling dedup must not start a new viewing history.
+        records = [v for v in (key, binding) if v not in self.archive]
+        if records:
+            with locked_file(filename, "a", encoding="utf-8") as stream:
+                stream.write("".join(v + "\n" for v in records))
+            self.archive.update(records)
 
 
 def _js_runtimes() -> dict:
@@ -196,17 +279,18 @@ def detect_local_proxy(timeout: float = 0.4) -> Optional[str]:
     return None
 
 
-def _ydl_opts(job: DownloadJob) -> dict:
+def _ydl_opts(job: DownloadJob, stage: str) -> dict:
+    suffix = f" [{range_key(job.section)}]" if job.section else ""
     opts = {
         "outtmpl": os.path.join(
             "%(playlist_title|.)s",
-            "%(playlist_index&{:>03} - |)s%(title).150B.%(ext)s",
+            "%(playlist_index&{:>03} - |)s%(title).150B" + suffix + ".%(ext)s",
         ),
-        "paths": {"home": os.path.abspath(job.outdir)},
-        "overwrites": not job.dedup,
+        "paths": {"home": stage, "temp": stage},
+        "overwrites": True,  # Everything yt-dlp can overwrite belongs to this attempt.
         "ffmpeg_location": _FFMPEG_EXE,
         "noplaylist": not job.playlist,
-        "ignoreerrors": job.playlist,  # dead/private entries shouldn't kill a playlist batch
+        "ignoreerrors": "only_download" if job.playlist else False,
         "quiet": True,
         "no_warnings": True,
         "windowsfilenames": True,
@@ -223,7 +307,7 @@ def _ydl_opts(job: DownloadJob) -> dict:
         opts["final_ext"] = job.audio_codec
     else:
         opts["format"] = _format_selector(job.quality)
-        opts["merge_output_format"] = "mp4"
+        opts["merge_output_format"] = "mp4/mkv"
         opts["postprocessors"] = [{"key": "FFmpegMetadata"}]
     if job.proxy is not None:
         opts["proxy"] = job.proxy
@@ -232,20 +316,21 @@ def _ydl_opts(job: DownloadJob) -> dict:
     if job.section:
         start, end = job.section
         opts["download_ranges"] = yt_dlp.utils.download_range_func(
-            None, [(start, end)]
+            None, [(start, float("inf") if end is None else end)]
         )
+        opts["external_downloader_args"] = {"ffmpeg_o": ["-abort_on", "empty_output_stream"]}
+        opts["force_keyframes_at_cuts"] = True
     if job.subtitles:
         opts.update(
             writesubtitles=True,
             writeautomaticsub=True,
-            subtitleslangs=["ko.*", "en.*", "all", "-live_chat"],
+            subtitleslangs=["ko(?:[-_].*)?", "en(?:[-_].*)?"],
             postprocessors=(opts.get("postprocessors") or [])
             + [{"key": "FFmpegSubtitlesConvertor", "format": "srt"}],
         )
-    if job.dedup:
-        opts["download_archive"] = os.path.join(
-            job.outdir, f".dawn-archive-{job.mode}-{job.output_format}.txt"
-        )
+    archive = os.path.join(job.outdir, f".dawn-archive-{job.mode}-{job.output_format}.txt")
+    if job.dedup or os.path.isfile(archive):
+        opts["download_archive"] = archive
     return opts
 
 
@@ -270,6 +355,14 @@ class _MediaCoverPP(PostProcessor):
         if self.cancel.is_set():
             raise Cancelled()
         obsolete, info = self.extract_audio.run(info) if self.extract_audio else ([], info)
+        if not self.extract_audio and info["ext"] != "mp4":
+            try:
+                obsolete, info = FFmpegVideoRemuxerPP(self._downloader, preferedformat="mp4").run(info)
+            except FFmpegPostProcessorError:
+                if self.cancel.is_set():
+                    raise Cancelled()
+                # Some source codecs (e.g. VP8) cannot be copied into MP4.
+                obsolete, info = FFmpegVideoConvertorPP(self._downloader, preferedformat="mp4").run(info)
         path = info["filepath"]
         # FFmpeg strips attached pictures when extracting audio. Its original
         # input is still here until we return the deletion list to yt-dlp.
@@ -287,7 +380,7 @@ class _MediaCoverPP(PostProcessor):
                     self._warn("사용할 수 있는 앨범아트가 없어 음원만 저장했어요.")
             elif cover and path.lower().endswith(".mp4"):
                 video = MP4(path)
-                video["covr"] = [MP4Cover(cover.jpeg, imageformat=MP4Cover.FORMAT_JPEG)]
+                set_mp4_cover(video, cover)
                 video.save()
                 self.progress({"event": "pp", "name": "cover"})
         except (OSError, MutagenError) as exc:
@@ -311,60 +404,60 @@ def _try_download(
     pp_hooks: list,
     cancel: threading.Event,
     tempdir: str,
-) -> tuple[Optional[dict], bool, str]:
-    """Download, retrying with alternate YouTube player clients when the
-    current IP is bot-gated on the default (web) client."""
-    last_exc: Optional[Exception] = None
-    for clients in _PLAYER_CLIENTS:
+) -> dict:
+    host = (urlsplit(job.url).hostname or "").lower()
+    youtube = host in ("youtu.be", "youtube.com") or host.endswith(".youtube.com")
+    clients_iter = iter(_PLAYER_CLIENTS if youtube else _PLAYER_CLIENTS[:1])
+    clients = next(clients_iter)
+    subtitle_note = ""
+    while True:
         if cancel.is_set():
             raise Cancelled()
-        opts = _ydl_opts(job)
-        opts["paths"]["temp"] = tempdir
+        opts = _ydl_opts(job, tempdir)
         opts["progress_hooks"] = progress_hooks
         opts["postprocessor_hooks"] = pp_hooks
         if clients != ["default"]:
             opts["extractor_args"] = {"youtube": {"player_client": clients}}
+        publish = PublishPP(tempdir, job)
         try:
-            with _DownloadYDL(opts) as ydl:
+            with _DownloadYDL(opts, job, cancel) as ydl:
                 covers = _MediaCoverPP(ydl, job, progress, cancel)
                 ydl.add_post_processor(covers)
+                ydl.add_post_processor(publish, when="after_move")
                 progress({"event": "info", "phase": "extract"})
                 info = ydl.extract_info(job.url, download=True)
-                return info, ydl.archive_skipped, covers.completion_note
+                playlist = bool(info and info.get("entries") is not None)
+                if playlist and info and info.get("title"):
+                    progress({"event": "title", "title": info["title"]})
+                if ydl.last_error:
+                    raise DownloadError(ydl.last_error)
+                result = result_location(job.outdir, publish.paths, playlist)
+                if not result:
+                    if ydl.archive_skipped:
+                        return {"event": "skipped", "message": f"이미 저장한 {job.output_format.upper()} 형식이에요. 필요하면 다시 받을 수 있어요."}
+                    raise DownloadError("저장한 파일이 없어요. 원본이나 재생목록의 이용 가능 여부를 확인하세요.")
+                message = " ".join(filter(None, (subtitle_note, publish.note, covers.completion_note)))
+                if message:
+                    result["message"] = message
+                return {"event": "done", **result}
         except Cancelled:
+            if publish.paths:
+                return {"event": "cancelled", "message": f"이미 저장한 파일 {len(publish.paths)}개는 유지했어요.",
+                        **result_location(job.outdir, publish.paths, True)}
             raise
-        except Exception as e:  # noqa: BLE001
+        except (DownloadError, OSError) as exc:
+            if publish.paths:
+                return {"event": "error", "message": f"파일 {len(publish.paths)}개는 저장했지만 작업을 끝내지 못했어요. {exc}",
+                        **result_location(job.outdir, publish.paths, job.playlist or len(publish.paths) > 1)}
             if cancel.is_set():
-                raise Cancelled()
-            msg = str(e)
-            # 자막은 있으면 좋은 것 — 자막 다운로드 실패가 전체 작업을 죽이면 안 됨
-            if job.subtitles and "subtitle" in msg.lower():
-                job = _no_subs(job)
+                raise Cancelled() from exc
+            if job.subtitles and "subtitle" in str(exc).lower():
+                job = replace(job, subtitles=False)
+                subtitle_note = "자막을 받지 못해 미디어만 저장했어요."
                 continue
-            last_exc = e
-            if not _RETRYABLE.search(msg):
+            clients = next(clients_iter, None) if _RETRYABLE.search(str(exc)) else None
+            if clients is None:
                 raise
-    assert last_exc is not None
-    raise last_exc
-
-
-def _no_subs(job: DownloadJob) -> DownloadJob:
-    """Clone job with subtitles disabled (429/region-locked subs shouldn't
-    kill the media download)."""
-    return replace(job, subtitles=False)
-
-
-def _final_files(info: dict):
-    """Yield (info_dict, final_filepath) for every downloaded file,
-    recursing into playlist entries."""
-    if not isinstance(info, dict):
-        return
-    for rd in info.get("requested_downloads") or []:
-        path = rd.get("filepath")
-        if path:
-            yield info, os.path.normpath(path)
-    for entry in info.get("entries") or []:
-        yield from _final_files(entry)
 
 
 # ---------------------------------------------------------------------------
@@ -405,15 +498,18 @@ def run_job(
             progress({"event": "progress", "fraction": 1.0, "phase": "postprocess"})
 
     def pp_hook(d: dict) -> None:
-        if cancel.is_set():
-            raise Cancelled()
         if d.get("status") == "started":
+            if cancel.is_set():
+                raise Cancelled()
             progress({"event": "pp", "name": d.get("postprocessor")})
 
+    result = None
     try:
         with ExitStack() as connections:
             if cancel.is_set():
                 raise Cancelled()
+            if job.section is not None:
+                job = replace(job, section=normalized_section(job.section))
             try:
                 os.makedirs(job.outdir, exist_ok=True)
                 tempdir = connections.enter_context(TemporaryDirectory(prefix=".dawn-", dir=os.path.abspath(job.outdir)))
@@ -429,28 +525,14 @@ def run_job(
                 job = replace(job, proxy=detect_local_proxy())
             if cancel.is_set():
                 raise Cancelled()
-            info, archive_skipped, artwork_note = _try_download(
-                job, progress, [progress_hook], [pp_hook], cancel, tempdir
-            )
-            if archive_skipped and not any(_final_files(info)):
-                if cancel.is_set():
-                    raise Cancelled()
-                progress({"event": "skipped", "message": f"이미 저장한 {job.output_format.upper()} 형식이에요. 필요하면 다시 받을 수 있어요."})
-                return
-            if not info:
-                raise RuntimeError("다운로드할 항목을 가져오지 못했어요.")
-            if info.get("entries") is not None and info.get("title"):
-                progress({"event": "title", "title": info["title"]})
-            if cancel.is_set():
-                raise Cancelled()
-        result = result_location(job.outdir, _final_files(info), job.playlist or info.get("entries") is not None)
-        if artwork_note:
-            result["message"] = artwork_note
-        progress({"event": "done", **result})
+            result = _try_download(job, progress, [progress_hook], [pp_hook], cancel, tempdir)
+        progress(result)
     except Cancelled:
-        progress({"event": "cancelled"})
+        progress(result or {"event": "cancelled"})
     except Exception as e:  # noqa: BLE001 - surface message to UI
-        if cancel.is_set():
+        if result and result.get("result_path"):
+            progress({**result, "event": "error", "message": f"파일은 저장했지만 마무리하지 못했어요: {e}"})
+        elif cancel.is_set():
             progress({"event": "cancelled"})
         else:
             progress({"event": "error", "message": str(e)})

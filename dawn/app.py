@@ -61,6 +61,7 @@ from .presets import AUDIO_QUALITIES, VIDEO_QUALITIES, Preset, PresetButton
 from .queueing import JobQueueList, Worker
 from .recovery import LoginFields, RetryDialog, recovery_advice
 from .results import result_label, reveal_output
+from .sections import parse_section
 from .theme import ACCENT, DEEP, EDGE, INK, STYLESHEET, WHITE, Dropdown, glyph
 
 APP_NAME = "Dawn"
@@ -86,12 +87,12 @@ QUEUE_FILTERS = (
     ("완료·건너뜀", ("done", "skipped")), ("실패·취소", ("error", "cancelled")),
 )
 
-def _output_key(mode: str, codec: str, outdir: str) -> tuple:
-    return mode, codec if mode == "audio" else None, os.path.normcase(os.path.realpath(outdir))
+def _output_key(mode: str, codec: str, outdir: str, section) -> tuple:
+    return mode, codec if mode == "audio" else None, os.path.normcase(os.path.realpath(outdir)), section
 
 
 def _job_key(job: DownloadJob) -> tuple:
-    return (job.url, *_output_key(job.mode, job.audio_codec, job.outdir))
+    return (job.url, *_output_key(job.mode, job.audio_codec, job.outdir, job.section))
 
 
 def _res(name: str) -> str:
@@ -287,7 +288,7 @@ class JobRow(QFrame):
         self.set_state("wait")
 
     def show_result(self) -> None:
-        if self.status in ("done", "skipped"):
+        if self.result_path or self.status in ("done", "skipped"):
             reveal_output(self, self.result_path, self.job.outdir, self.result_kind)
 
     def _show_error(self) -> None:
@@ -331,7 +332,7 @@ class JobRow(QFrame):
             self.retry_btn.setText("다시 받기" if status == "skipped" else "다시 시도")
             self.retry_btn.setVisible(status in ("error", "cancelled", "skipped"))
             self.folder_btn.setText(result_label(self.result_kind))
-            self.folder_btn.setVisible(status in ("done", "skipped"))
+            self.folder_btn.setVisible(bool(self.result_path) or status in ("done", "skipped"))
             self.bar.setRange(0, 100)
             self.bar.setValue(100 if status == "done" else 0)
 
@@ -385,10 +386,10 @@ class MainWindow(QMainWindow):
         self.worker.progressed.connect(self._on_progress, Qt.QueuedConnection)
         self._closing = False
         self.worker.finished.connect(self._finish_close)
-        self.worker.start()
 
         self._build_ui()
         self._load_settings()
+        self.worker.start()
         self._on_url_changed()
         if self.dpi_chk is None and self.settings.value("dpi_bypass", False, type=bool):
             # A previously requested route is gone. Do not start unattended transfers.
@@ -404,11 +405,8 @@ class MainWindow(QMainWindow):
         self._clip_timer = QTimer(self)
         self._clip_timer.setInterval(1200)
         self._clip_timer.timeout.connect(self._clipboard_tick)
-        self.clip_chk.toggled.connect(
-            lambda on: self._clip_timer.start() if on else self._clip_timer.stop()
-        )
-        if self.clip_chk.isChecked():
-            self._clip_timer.start()
+        self.clip_chk.toggled.connect(self._watch_clipboard)
+        self._watch_clipboard(self.clip_chk.isChecked())
 
     # ----- UI -----
 
@@ -820,23 +818,33 @@ class MainWindow(QMainWindow):
         default_dir = os.path.join(
             QStandardPaths.writableLocation(QStandardPaths.DownloadLocation), "Dawn"
         )
-        self.folder_edit.setText(self.settings.value("outdir", "") or default_dir)
-        self.parallel_combo.setCurrentIndex(max(0, min(3, int(self.settings.value("parallel", 2)) - 1)))
+
+        def text(key, default=""):
+            value = self.settings.value(key, default)
+            return value if isinstance(value, str) else default
+
+        folder = text("outdir")
+        self.folder_edit.setText(folder if os.path.isabs(folder) and "\0" not in folder else default_dir)
+        try:
+            parallel = int(self.settings.value("parallel", 2))
+        except (TypeError, ValueError, OverflowError):
+            parallel = 2
+        self.parallel_combo.setCurrentIndex(max(0, min(3, parallel - 1)))
         self.worker.max_parallel = self.parallel_combo.currentData()
         self.login.set_config(CookieConfig(self.settings.value("cookie_browser", "") or None,
                                            self.settings.value("cookie_file", "") or None))
         self.playlist_chk.setChecked(self.settings.value("playlist", False, type=bool))
-        self.proxy_edit.setText(self.settings.value("proxy", ""))
+        self.proxy_edit.setText(text("proxy"))
         self.geo_chk.setChecked(self.settings.value("geo_bypass", False, type=bool))
         self.autoproxy_chk.setChecked(
             self.settings.value("autoproxy", True, type=bool)
         )
-        self.auto_chk.setChecked(self.settings.value("auto_start", False, type=bool))
-        self.sec_start.setText(self.settings.value("sec_start", ""))
-        self.sec_end.setText(self.settings.value("sec_end", ""))
+        self.auto_chk.setChecked(str(self.settings.value("auto_start", False)).lower() == "true")
+        self.sec_start.setText(text("sec_start"))
+        self.sec_end.setText(text("sec_end"))
         self.subs_chk.setChecked(self.settings.value("subtitles", False, type=bool))
         self.dedup_chk.setChecked(self.settings.value("dedup", True, type=bool))
-        self.clip_chk.setChecked(self.settings.value("clip_watch", False, type=bool))
+        self.clip_chk.setChecked(str(self.settings.value("clip_watch", False)).lower() == "true")
         if self.dpi_chk is not None:
             self.dpi_chk.setChecked(self.settings.value("dpi_bypass", False, type=bool))
             self._update_bypass_controls()
@@ -868,6 +876,7 @@ class MainWindow(QMainWindow):
     # ----- actions -----
 
     def _set_mode(self, mode: str) -> None:
+        mode = "audio" if mode == "audio" else "video"
         if self.quality_combo.count():
             if mode == self._mode:
                 return
@@ -985,34 +994,50 @@ class MainWindow(QMainWindow):
             self.url_edit.setFocus()
 
     def _queue_links(self, urls: tuple[str, ...], *, from_editor: bool = False) -> None:
-        active = []
-        added = 0
-        outdir = self.folder_edit.text().strip()
-        output = _output_key(self._mode, self._job_quality()[1], outdir)
+        remaining = []
+        added = active = declined = 0
+        outdir = self.folder_edit.text()
+        if not os.path.isabs(outdir) or "\0" in outdir:
+            self.feedback_lbl.setText("다운로드할 저장 폴더를 먼저 선택해 주세요.")
+            return
+        try:
+            section = parse_section(self.sec_start.text(), self.sec_end.text())
+        except ValueError as exc:
+            self.feedback_lbl.setText(f"저장 구간을 확인해 주세요. {exc}")
+            return
+        output = _output_key(self._mode, self._job_quality()[1], outdir, section)
         for url in urls:
             if self._url_active((url, *output), reveal=from_editor):
-                active.append(url)
+                remaining.append(url)
+                active += 1
                 continue
-            self._add_row(self._make_job(url, outdir))
+            playlist = self._resolve_playlist(url)
+            if playlist is None:
+                remaining.append(url)
+                declined += 1
+                continue
+            self._add_row(self._make_job(url, outdir, section, playlist))
             added += 1
         if added:
             if from_editor:
-                self.url_edit.setPlainText("\n".join(active))
+                self.url_edit.setPlainText("\n".join(remaining))
             self._update_summary()
             if from_editor and not active:
                 latest = self.list.item(self.list.count() - 1)
                 if latest.isHidden():
                     self._reset_queue_filter()
                 self.list.scrollToItem(latest)
-        if from_editor and self.view_tabs.isVisible():
+        if from_editor and self.view_tabs.isVisible() and (added or active):
             self.view_tabs.setCurrentIndex(1)
             self.list.setFocus()
         parts = [f"{added}개를 목록에 추가했어요."] if added else []
         if active:
-            parts.append(f"이미 진행 중인 링크 {len(active)}개는 추가하지 않았어요.")
+            parts.append(f"이미 진행 중인 링크 {active}개는 추가하지 않았어요.")
+        if declined:
+            parts.append(f"취소한 링크 {declined}개는 추가하지 않았어요.")
         self.feedback_lbl.setText(" ".join(parts))
 
-    def _make_job(self, url: str, outdir: str) -> DownloadJob:
+    def _make_job(self, url: str, outdir: str, section, playlist: bool) -> DownloadJob:
         codec_q = self._job_quality()
         bypass = self.dpi_chk is not None and self.dpi_chk.isChecked()
         return DownloadJob(
@@ -1022,12 +1047,12 @@ class MainWindow(QMainWindow):
             quality=codec_q[0],
             audio_codec=codec_q[1],
             cookies=self.login.config(),
-            playlist=self._resolve_playlist(url),
+            playlist=playlist,
             proxy=None if bypass else self.proxy_edit.text().strip() or None,
             dpi_bypass=bypass,
             auto_proxy=self.autoproxy_chk.isChecked() and not bypass,
             geo_bypass=self.geo_chk.isChecked(),
-            section=self._parse_section(),
+            section=section,
             subtitles=self.subs_chk.isChecked(),
             dedup=self.dedup_chk.isChecked(),
         )
@@ -1040,39 +1065,22 @@ class MainWindow(QMainWindow):
             return q, codec
         return data, "mp3"
 
-    def _parse_section(self) -> "tuple | None":
-        """Parse 'H:MM:SS'/'MM:SS'/'SS' fields into (start, end) seconds."""
-        def to_sec(s: str):
-            s = s.strip()
-            if not s:
-                return None
-            parts = s.split(":")
-            try:
-                nums = [float(p) for p in parts]
-            except ValueError:
-                return None
-            if len(nums) == 1:
-                return nums[0]
-            if len(nums) == 2:
-                return nums[0] * 60 + nums[1]
-            if len(nums) == 3:
-                return nums[0] * 3600 + nums[1] * 60 + nums[2]
-            return None
-
-        start = to_sec(self.sec_start.text())
-        end = to_sec(self.sec_end.text())
-        if start is None and end is None:
-            return None
-        return (start or 0, end)  # end None = 영상 끝까지 (yt-dlp는 None 지원)
+    def _watch_clipboard(self, enabled: bool) -> None:
+        if enabled:
+            self._last_clip = QApplication.clipboard().text().strip()
+            self._clip_timer.start()
+        else:
+            self._clip_timer.stop()
+            self._last_clip = ""
 
     def _clipboard_tick(self) -> None:
         if not self.clip_chk.isChecked():
             return
         text = QApplication.clipboard().text().strip()
-        if text == self._last_clip or not text:
+        if text == self._last_clip:
             return
         self._last_clip = text
-        if next(_links_in(text), None) == text:
+        if text and next(_links_in(text), None) == text:
             self._queue_links((text,))
 
     def _notify_done(self, title: str) -> None:
@@ -1084,20 +1092,26 @@ class MainWindow(QMainWindow):
         else:
             QApplication.alert(self, 0)
 
-    def _resolve_playlist(self, url: str) -> bool:
-        if not is_playlist_url(url):
-            return False
+    def _resolve_playlist(self, url: str) -> bool | None:
         if self.playlist_chk.isChecked():
             return True
+        if not is_playlist_url(url):
+            return False
         box = QMessageBox(self)
         box.setWindowTitle("재생목록 감지")
         box.setText("이 링크는 재생목록을 포함하고 있습니다.")
-        box.setInformativeText("재생목록 전체를 받을까요, 이 영상만 받을까요?")
+        only_playlist = QUrl(url).path().rstrip("/") == "/playlist"
+        box.setInformativeText("재생목록 전체를 받을까요?" if only_playlist else "재생목록 전체를 받을까요, 이 영상만 받을까요?")
         all_btn = box.addButton("재생목록 전체", QMessageBox.AcceptRole)
-        box.addButton("이 영상만", QMessageBox.RejectRole)
-        box.setDefaultButton(all_btn)
+        single = None if only_playlist else box.addButton("이 영상만", QMessageBox.ActionRole)
+        cancel = box.addButton("취소", QMessageBox.RejectRole)
+        box.setEscapeButton(cancel)
+        box.setDefaultButton(single or cancel)
         box.exec()
-        return box.clickedButton() is all_btn
+        chosen = box.clickedButton()
+        if chosen is all_btn:
+            return True
+        return False if single is not None and chosen is single else None
 
     def _url_active(self, key: tuple, *, reveal: bool = True) -> bool:
         for item, row in self._rows.values():

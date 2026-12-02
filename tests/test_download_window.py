@@ -13,7 +13,7 @@ import wave
 from mutagen.id3 import APIC
 from mutagen.wave import WAVE
 from PIL import Image
-from PySide6.QtCore import QLibraryInfo, QMimeData, QSettings, Qt, QUrl, QVersionNumber
+from PySide6.QtCore import QLibraryInfo, QMimeData, QSettings, Qt, QTimer, QUrl, QVersionNumber
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QKeySequence
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
@@ -217,6 +217,84 @@ class DownloadWindowTest(unittest.TestCase):
             wait_for(row, "extract")
             row.cancel_btn.click()
             wait_for(row, "cancelled")
+
+    def test_invalid_sections_keep_the_draft_and_distinct_valid_clips_queue(self):
+        w = self.window
+        w.pause_action.trigger()
+        url = "https://example.org/song"
+        w.url_edit.setPlainText(url)
+        for start, end in (("bad", ""), ("", "NaN"), ("1:60", ""), ("-1", ""), ("3", "2"), ("2", "2")):
+            with self.subTest(start=start, end=end):
+                w.sec_start.setText(start)
+                w.sec_end.setText(end)
+                w.start_btn.click()
+                self.assertEqual(w.list.count(), 0)
+                self.assertEqual(w.url_edit.toPlainText(), url)
+                self.assertIn("구간", w.feedback_lbl.text())
+        for start, end in (("", ""), ("0:00.25", ""), ("0.25", "1:02.5"), ("0.250", "")):
+            w.sec_start.setText(start)
+            w.sec_end.setText(end)
+            w.url_edit.setPlainText(url)
+            w.start_btn.click()
+        sections = [w.list.itemWidget(w.list.item(i)).job.section for i in range(w.list.count())]
+        self.assertEqual(sections, [None, (.25, None), (.25, 62.5)])
+        self.assertEqual(w.url_edit.toPlainText(), url)
+
+    def test_dismissing_playlist_prompt_never_starts_a_download(self):
+        w = self.window
+        w.pause_action.trigger()
+        for path in ("playlist?list=album", "watch?v=song&list=album"):
+            link = "https://www.youtube.com/" + path
+            w.url_edit.setPlainText(link)
+            QTimer.singleShot(0, lambda: self.app.activeModalWidget().reject())
+            w.start_btn.click()
+            self.assertEqual(w.list.count(), 0)
+            self.assertEqual(w.url_edit.toPlainText(), link)
+        w.playlist_chk.setChecked(True)
+        w.url_edit.setPlainText("https://example.org/collection")
+        w.start_btn.click()
+        row = w.list.itemWidget(w.list.item(0))
+        self.assertTrue(row.job.playlist)
+        w._on_progress(w.list.item(0).data(Qt.UserRole), {"event": "error", "message": "일부 항목 실패",
+                       "result_kind": "directory", "result_path": str(self.root)})
+        self.assertFalse(row.folder_btn.isHidden())
+        with patch("dawn.app.reveal_output") as reveal:
+            row.folder_btn.click()
+            reveal.assert_called_once_with(row, str(self.root), row.job.outdir, "directory")
+
+    def test_clipboard_watcher_ignores_stale_links_and_accepts_a_new_copy(self):
+        w, clipboard = self.window, self.app.clipboard()
+        url = "https://example.org/clipboard"
+        clipboard.setText(url)
+        w.pause_action.trigger()
+        w.clip_chk.setChecked(True)
+        w._clipboard_tick()
+        self.assertEqual(w.list.count(), 0)
+        clipboard.clear()
+        w._clipboard_tick()
+        clipboard.setText(url)
+        w._clipboard_tick()
+        self.assertEqual(w.list.itemWidget(w.list.item(0)).job.url, url)
+        w.clip_chk.setChecked(False)
+        clipboard.setText("https://example.org/while-off")
+        w.clip_chk.setChecked(True)
+        w._clipboard_tick()
+        self.assertEqual(w.list.count(), 1)
+
+    def test_corrupt_preferences_do_not_start_unattended_transfers(self):
+        settings = QSettings(str(self.root / "invalid.ini"), QSettings.IniFormat)
+        for key, value in (("parallel", "broken"), ("mode", "removed"), ("clip_watch", "broken"),
+                           ("auto_start", "broken"), ("proxy", ["bad"]), ("sec_end", ["bad"])):
+            settings.setValue(key, value)
+        settings.setValue("outdir", str(self.root))
+        with patch("dawn.app.QSettings", return_value=settings):
+            restored = MainWindow()
+        self.addCleanup(restored.close)
+        self.assertEqual(restored.worker.max_parallel, 2)
+        self.assertTrue(restored.btn_video.isChecked())
+        self.assertFalse(restored.clip_chk.isChecked() or restored.auto_chk.isChecked() or restored._clip_timer.isActive())
+        self.assertEqual((restored.folder_edit.text(), restored.proxy_edit.text(), restored.sec_end.text()),
+                         (str(self.root), "", ""))
 
     def test_mixed_batch_cancel_retry_and_clear_keep_files_and_failures(self):
         w = self.window

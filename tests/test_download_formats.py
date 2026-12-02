@@ -9,6 +9,7 @@ import os
 from io import BytesIO
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 import tempfile
 import threading
@@ -163,6 +164,179 @@ class DownloadFormatsTest(unittest.TestCase):
         self.assertGreater(self.requests["/sample.mp4"], before)
         self.assertGreater(MP3(self.output / "sample.mp3").info.length, 0.5)
 
+    def test_failed_and_cancelled_replacement_preserve_the_last_good_file(self):
+        source = Path(self.source_tmp.name)
+        with tempfile.TemporaryDirectory(dir=source) as folder:
+            media = Path(folder) / "song.mp4"
+            shutil.copyfile(source / "sample.mp4", media)
+            job = replace(self.job, mode="audio", quality="0", url=f"{self.base_url}/{media.parent.name}/song.mp4")
+            target = Path(self.download(job)[-1]["result_path"])
+            original = target.read_bytes()
+            redo = replace(job, dedup=False)
+            cancel, events = threading.Event(), []
+
+            def interrupt(event):
+                events.append(event)
+                if event.get("phase") == "postprocess":
+                    cancel.set()
+
+            run_job(redo, interrupt, cancel)
+            self.assertEqual(events[-1]["event"], "cancelled")
+            self.assertEqual(target.read_bytes(), original)
+            media.write_bytes(b"not a playable recording")
+            self.download(redo, terminal="error")
+            self.assertEqual(target.read_bytes(), original)
+            shutil.copyfile(source / "sample.mp4", media)
+            self.assertEqual(self.download(redo)[-1]["result_path"], str(target))
+            self.assertEqual(list(self.output.glob("*.mp3")), [target])
+
+    def test_replacing_a_download_with_my_own_file_revokes_overwrite_permission(self):
+        saved = Path(self.download(self.job)[-1]["result_path"])
+        edited = b"user version with new tags"
+        saved.write_bytes(edited)
+        job = replace(self.job, dedup=False)
+        replacement = Path(self.download(job)[-1]["result_path"])
+        self.assertNotEqual(saved, replacement)
+        self.assertEqual(saved.read_bytes(), edited)
+        self.assert_video(replacement)
+        self.assertEqual(self.download(job)[-1]["result_path"], str(replacement))
+        self.assertEqual(saved.read_bytes(), edited)
+
+    def test_different_sources_with_the_same_name_keep_their_own_output(self):
+        source = Path(self.source_tmp.name)
+        occupant = self.output / "same.mp3"
+        occupant.write_bytes(b"my unrelated original")
+        with tempfile.TemporaryDirectory(dir=source) as folder:
+            root = Path(folder)
+            (root / "one").mkdir()
+            (root / "two").mkdir()
+            shutil.copyfile(source / "record.mp3", root / "one/same.mp3")
+            subprocess.run([_FFMPEG_EXE, "-v", "error", "-i", str(source / "record.mp3"), "-t", "0.3",
+                            "-vn", "-c:a", "libmp3lame", str(root / "two/same.mp3")], check=True)
+            jobs = [replace(self.job, mode="audio", quality="0", url=f"{self.base_url}/{root.name}/{sub}/same.mp3")
+                    for sub in ("one", "two")]
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                paths = [Path(events[-1]["result_path"]) for events in pool.map(self.download, jobs)]
+            self.assertNotEqual(paths[0], paths[1])
+            self.assertGreater(MP3(paths[0]).info.length, .9)
+            self.assertLess(MP3(paths[1]).info.length, .45)
+            before = paths[0].read_bytes()
+            for job in jobs:
+                self.download(job, terminal="skipped")
+            self.assertEqual(self.download(replace(jobs[1], dedup=False))[-1]["result_path"], str(paths[1]))
+            self.assertEqual(paths[0].read_bytes(), before)
+            self.assertEqual(occupant.read_bytes(), b"my unrelated original")
+
+    def test_whole_track_and_each_clip_have_independent_files_and_history(self):
+        job = replace(self.job, mode="audio", quality="0")
+        full = Path(self.download(job)[-1]["result_path"])
+        original = full.read_bytes()
+        paths = {full}
+        for section, duration in (((.15, .50), .35), ((.25, None), .75)):
+            clipped = replace(job, section=section)
+            path = Path(self.download(clipped)[-1]["result_path"])
+            self.assertNotIn(path, paths)
+            self.assertAlmostEqual(MP3(path).info.length, duration, delta=.10)
+            self.download(clipped, terminal="skipped")
+            paths.add(path)
+        self.download(job, terminal="skipped")
+        self.assertEqual(full.read_bytes(), original)
+
+    def test_clip_captions_are_trimmed_and_timed_from_the_saved_start(self):
+        with tempfile.TemporaryDirectory(dir=self.source_tmp.name) as folder:
+            root = Path(folder)
+            (root / "sub.vtt").write_text("WEBVTT\n\n00:00:00.000 --> 00:00:00.100\nBefore\n\n"
+                                         "00:00:00.150 --> 00:00:00.400\nLeft\n\n"
+                                         "00:00:00.500 --> 00:00:00.950\nRight\n", encoding="utf-8")
+            (root / "clip.html").write_text('<html><video src="/sample.mp4">'
+                                           '<track srclang="en" src="sub.vtt"></video></html>')
+            job = replace(self.job, url=f"{self.base_url}/{root.name}/clip.html", subtitles=True)
+            for section, end in (((.25, .75), "00,500"), ((.25, None), "00,700")):
+                with self.subTest(section=section):
+                    media = Path(self.download(replace(job, section=section))[-1]["result_path"])
+                    srt = media.with_suffix(".en.srt").read_text(encoding="utf-8")
+                    self.assertNotIn("Before", srt)
+                    self.assertIn("00:00:00,000 --> 00:00:00,150\nLeft", srt)
+                    self.assertIn(f"00:00:00,250 --> 00:00:{end}\nRight", srt)
+
+    def test_empty_clip_fails_without_archiving_or_replacing_media(self):
+        job = replace(self.job, mode="audio", section=(5, None))
+        for _ in range(2):
+            self.download(job, terminal="error")
+        self.assertFalse(list(self.output.glob("*.mp3")))
+        self.assertFalse(list(self.output.glob(".dawn-archive-*")))
+
+    def test_unavailable_and_partial_playlists_remain_retryable(self):
+        source = Path(self.source_tmp.name)
+        with tempfile.TemporaryDirectory(dir=source) as folder:
+            root = Path(folder)
+            (root / "index.html").write_text('<html><title>Clips</title><video src="one.mp4"></video>'
+                                           '<video src="two.mp4"></video></html>', encoding="utf-8")
+            job = replace(self.job, url=f"{self.base_url}/{root.name}/index.html", playlist=True)
+            empty = self.download(job, terminal="error")[-1]
+            self.assertNotIn("result_path", empty)
+            shutil.copyfile(source / "sample.mp4", root / "one.mp4")
+            partial = self.download(job, terminal="error")[-1]
+            self.assertEqual(partial["result_kind"], "directory")
+            saved = Path(partial["result_path"])
+            one, = saved.glob("*.mp4")
+            self.assert_video(one)
+            before = self.requests[f"/{root.name}/one.mp4"]
+            self.download(job, terminal="error")  # One archived, one still missing: not a skip.
+            shutil.copyfile(source / "sample.mp4", root / "two.mp4")
+            self.assertEqual(self.download(job)[-1]["result_path"], str(saved))
+            self.assertEqual(self.requests[f"/{root.name}/one.mp4"], before)
+            self.assertEqual(len(list(saved.glob("*.mp4"))), 2)
+            self.download(job, terminal="skipped")
+
+    def test_single_stream_downloads_really_produce_mp4(self):
+        source = Path(self.source_tmp.name)
+        with tempfile.TemporaryDirectory(dir=source) as folder:
+            root = Path(folder)
+            for name, codecs in (("lossless.mkv", ["-c", "copy"]),
+                                 ("legacy.webm", ["-an", "-c:v", "libvpx", "-deadline", "realtime"])):
+                with self.subTest(name=name):
+                    subprocess.run([_FFMPEG_EXE, "-v", "error", "-i", str(source / "sample.mp4"),
+                                    "-t", "0.5", *codecs, str(root / name)], check=True)
+                    path = Path(self.download(replace(self.job, url=f"{self.base_url}/{root.name}/{name}"))[-1]["result_path"])
+                    self.assertEqual(path.suffix, ".mp4")
+                    self.assertEqual(path.read_bytes()[4:8], b"ftyp")
+                    self.assert_video(path)
+
+    def test_resolution_limit_does_not_fall_back_to_a_known_larger_stream(self):
+        with tempfile.TemporaryDirectory(dir=self.source_tmp.name) as folder:
+            root = Path(folder)
+            (root / "res.html").write_text('<html><video><source src="/sample.mp4?high" label="1080p">'
+                                           '<source src="/sample.mp4?low" label="720p"></video></html>')
+            job = replace(self.job, url=f"{self.base_url}/{root.name}/res.html", quality="480")
+            self.download(job, terminal="error")
+            self.assertEqual(self.requests["/sample.mp4?high"], 0)
+            result = self.download(replace(job, quality="720"))[-1]
+            self.assert_video(result["result_path"])
+            self.assertGreater(self.requests["/sample.mp4?low"], 0)
+            self.assertEqual(self.requests["/sample.mp4?high"], 0)
+
+    def test_requested_caption_languages_and_missing_caption_fallback(self):
+        source = Path(self.source_tmp.name)
+        with tempfile.TemporaryDirectory(dir=source) as folder:
+            root = Path(folder)
+            for lang in ("ko", "en-US", "ja"):
+                (root / f"{lang}.vtt").write_text(f"WEBVTT\n\n00:00:00.000 --> 00:00:00.600\n{lang}\n", encoding="utf-8")
+            tracks = "".join(f'<track kind="subtitles" srclang="{lang}" src="{lang}.vtt">' for lang in ("ko", "en-US", "ja"))
+            (root / "sub.html").write_text(f'<html><video src="/sample.mp4">{tracks}</video></html>')
+            job = replace(self.job, url=f"{self.base_url}/{root.name}/sub.html", subtitles=True)
+            media = Path(self.download(job)[-1]["result_path"])
+            for lang in ("ko", "en-US"):
+                self.assertIn(lang, media.with_suffix(f".{lang}.srt").read_text(encoding="utf-8"))
+            self.assertEqual(self.requests[f"/{root.name}/ja.vtt"], 0)
+            (root / "ko.vtt").unlink()
+            edited = media.with_suffix(".en-US.srt")
+            edited.write_text("my corrections", encoding="utf-8")
+            result = self.download(replace(job, dedup=False))[-1]
+            self.assertIn("자막", result["message"])
+            self.assertEqual(result["result_path"], str(media))
+            self.assertEqual(edited.read_text(encoding="utf-8"), "my corrections")
+
     def test_downloaded_cover_is_reused_for_preview_and_audio_tags(self):
         self.download(replace(self.job, url=self.base_url + "/watch.html", mode="audio", quality="0"))
         self.assertEqual(self.requests["/cover.jpg"], 1)
@@ -181,7 +355,7 @@ class DownloadFormatsTest(unittest.TestCase):
                 if codec == "mp3":
                     audio = MP3(path)
                     self.assertEqual(audio.tags.version[:2], (2, 3))
-                    front, = audio.tags.getall("APIC")
+                    front, = (pic for pic in audio.tags.getall("APIC") if pic.type == 3)
                     self.assertEqual((front.type, front.mime), (3, "image/jpeg"))
                     data = front.data
                 elif codec == "m4a":
@@ -282,7 +456,7 @@ class DownloadFormatsTest(unittest.TestCase):
         result = self.download(replace(self.job, url=self.base_url + "/mixed.html",
                                        playlist=True, mode="audio", quality="0"))[-1]
         first, second = sorted(Path(result["result_path"]).glob("*.mp3"))
-        first_pic, = MP3(first).tags.getall("APIC")
+        first_pic, = (pic for pic in MP3(first).tags.getall("APIC") if pic.type == 3)
         self.assertEqual(hashlib.sha256(first_pic.data).digest(), hashlib.sha256(self.front).digest())
         second_pic, = MP3(second).tags.getall("APIC")
         with Image.open(BytesIO(second_pic.data)) as image:

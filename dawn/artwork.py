@@ -3,6 +3,8 @@ from dataclasses import dataclass
 from io import BytesIO
 import os
 import re
+import struct
+from time import monotonic
 
 from mutagen import MutagenError
 from mutagen.flac import FLAC, Picture
@@ -16,6 +18,9 @@ from yt_dlp.networking.exceptions import HTTPError, RequestError
 
 _RENDER_EDGE = 4096
 _MAX_DOWNLOAD = 32 << 20
+# The compressed byte limit alone doesn't bound the bitmap allocated by Pillow.
+_MAX_DECODE_PIXELS = 32 << 20
+_FETCH_BUDGET = 12
 # A FLAC PICTURE block (including its header fields) has a 24-bit length.
 _MAX_JPEG = (1 << 24) - 1024
 
@@ -78,22 +83,23 @@ def _square_box(img):
 
 
 def _prepared(raw, better_than):
-    if not raw:
+    if not raw or len(raw) > _MAX_DOWNLOAD:
         return None
     try:
         with Image.open(BytesIO(raw)) as original:
             w, h = original.size
             if min(w, h) <= better_than:
                 return None
-            oriented = original.getexif().get(274, 1) != 1
-            if (not oriented and original.format == 'JPEG' and original.mode == 'RGB'
-                    and w == h and not original.info.get('progression') and len(raw) <= _MAX_JPEG):
+            if (original.format == 'JPEG' and original.mode == 'RGB' and w == h
+                    and not original.info.get('progression') and len(raw) <= _MAX_JPEG
+                    and original.getexif().get(274, 1) == 1):
                 # Validate even passthrough images, without allocating the full bitmap.
                 original.draft('RGB', (128, 128))
                 original.load()
                 return Cover(w, raw)
-            if min(w, h, _RENDER_EDGE) <= better_than:
+            if min(w, h, _RENDER_EDGE) <= better_than or w * h > _MAX_DECODE_PIXELS:
                 return None
+            oriented = original.getexif().get(274, 1) != 1
             original.load()
             img = ImageOps.exif_transpose(original) if oriented else original
             box = _square_box(img)
@@ -116,7 +122,8 @@ def _prepared(raw, better_than):
                 dst.truncate()
                 img.save(dst, 'JPEG', quality=95, subsampling=0)
             return Cover(edge, dst.getvalue())
-    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+    except (OSError, ValueError, SyntaxError, EOFError, IndexError, TypeError,
+            struct.error, Image.DecompressionBombError):
         return None
 
 
@@ -130,7 +137,8 @@ def _best_images(images):
 
 
 def _edge(t):
-    return min(t.get('width') or 0, t.get('height') or 0)
+    w, h = t.get('width'), t.get('height')
+    return min(w, h) if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0 else 0
 
 
 def select_cover(info, client, cancel, *, original_path=None):
@@ -153,15 +161,23 @@ def select_cover(info, client, cancel, *, original_path=None):
                if k.lower() in ('referer', 'origin', 'user-agent', 'accept-language')}
     seen = set()
     candidates.sort(key=_edge, reverse=True)
+    deadline = monotonic() + _FETCH_BUDGET
     for t in candidates:
         if cancel.is_set():
             break
         url = t.get('url')
         if not url or url in seen or (best and 0 < _edge(t) <= best.edge):
             continue
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
         seen.add(url)
         try:
-            req = Request(url, headers={**headers, **(t.get('http_headers') or {})}, extensions={'timeout': 12})
+            # We have no cached body to use if a conditional GET returns 304.
+            thumbnail_headers = {k: v for k, v in (t.get('http_headers') or {}).items()
+                                 if k.lower() not in ('if-none-match', 'if-modified-since')}
+            req = Request(url, headers={**headers, **thumbnail_headers},
+                          extensions={'timeout': min(4, remaining)})
             with client.urlopen(req) as response:
                 raw = response.read(_MAX_DOWNLOAD + 1)
         except HTTPError as exc:
@@ -169,11 +185,16 @@ def select_cover(info, client, cancel, *, original_path=None):
             continue
         except (RequestError, OSError):
             continue
-        if len(raw) <= _MAX_DOWNLOAD:
-            candidate = _prepared(raw, best.edge if best else 0)
-            if candidate:
-                best = candidate
+        candidate = _prepared(raw, best.edge if best else 0)
+        if candidate:
+            best = candidate
     return best
+
+
+def set_mp4_cover(audio, cover):
+    # MP4 lists the primary cover first and has no APIC-style picture roles.
+    secondary = (p for p in audio.get('covr', ())[1:] if p != cover.jpeg)
+    audio['covr'] = [MP4Cover(cover.jpeg, imageformat=MP4Cover.FORMAT_JPEG), *secondary]
 
 
 def write_audio_tags(path, info, cover):
@@ -193,16 +214,25 @@ def write_audio_tags(path, info, cover):
             if value:
                 tags.add(frame(encoding=1, text=[str(value)]))
         if cover:
-            tags.delall('APIC')
-            tags.add(APIC(encoding=0, mime='image/jpeg', type=3, desc='', data=cover.jpeg))
+            for picture in tags.getall('APIC'):
+                if picture.type == 3:
+                    del tags[picture.HashKey]
+            # ID3 keys APIC frames by description, not by picture type.
+            desc = ''
+            if 'APIC:' in tags:
+                desc = 'Front cover'
+                while 'APIC:' + desc in tags:
+                    desc += ' '
+            tags.add(APIC(encoding=0, mime='image/jpeg', type=3, desc=desc, data=cover.jpeg))
         tags.update_to_v23()
         tags.save(path, v2_version=3)
         return
     if ext == '.m4a':
         audio = MP4(path)
-        fields = (('©nam', title), ('©ART', artist), ('aART', artist), ('©alb', album), ('©day', date))
+        album_artist = info.get('album_artist') or (artist if 'aART' not in audio else None)
+        fields = (('©nam', title), ('©ART', artist), ('aART', album_artist), ('©alb', album), ('©day', date))
         if cover:
-            audio['covr'] = [MP4Cover(cover.jpeg, imageformat=MP4Cover.FORMAT_JPEG)]
+            set_mp4_cover(audio, cover)
     elif ext == '.flac':
         audio = FLAC(path)
         fields = (('title', title), ('artist', artist), ('album', album), ('date', date))
@@ -211,8 +241,11 @@ def write_audio_tags(path, info, cover):
             pic.type, pic.mime = 3, 'image/jpeg'
             pic.width = pic.height = cover.edge
             pic.depth, pic.data = 24, cover.jpeg
+            secondary = [p for p in audio.pictures if p.type != 3]
             audio.clear_pictures()
             audio.add_picture(pic)
+            for p in secondary:
+                audio.add_picture(p)
     else:
         raise ValueError(f'Unsupported audio container: {ext}')
     for key, value in fields:

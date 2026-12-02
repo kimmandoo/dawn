@@ -145,6 +145,60 @@ class HistoryTest(unittest.TestCase):
             other.folder.click()
             self.assertEqual(Path(open_dir.call_args.args[0].toLocalFile()), self.root)
 
+    def test_disabled_history_erases_residual_rows_and_path_consent_on_launch(self):
+        settings = self.dialog.settings
+        settings.setValue("history/rememberResultPath", True)
+        settings.setValue("history/resultsV1", '["residual secret"]')
+        settings.setValue("outdir", str(self.root))
+        settings.sync()
+
+        restored = self.open_dialog()
+        self.assertFalse(restored.enabled)
+        self.assertFalse(restored.settings.contains("history/resultsV1"))
+        self.assertFalse(restored.settings.contains("history/rememberResultPath"))
+        self.assertEqual(restored.settings.value("outdir"), str(self.root))
+
+    def test_missing_or_corrupt_path_consent_scrubs_old_targets_without_losing_history(self):
+        d = self.dialog
+        d.toggle.click()
+        path = str(self.root / "private-name.flac")
+        d.record(self.job, "정상 기록", "done", result_path=path, result_kind="file")
+        saved = d.settings.value("history/resultsV1")
+        for flag in (None, False, "broken"):
+            with self.subTest(flag=flag):
+                if flag is None:
+                    d.settings.remove("history/rememberResultPath")
+                else:
+                    d.settings.setValue("history/rememberResultPath", flag)
+                d.settings.setValue("history/resultsV1", saved)
+                d.settings.sync()
+                restored = self.open_dialog()
+                self.assertNotIn("private-name", restored.settings.value("history/resultsV1"))
+                restored.record(self.job, "다음 기록", "done", result_path=path, result_kind="file")
+                rows = json.loads(restored.settings.value("history/resultsV1"))
+                self.assertEqual([r["title"] for r in rows], ["다음 기록", "정상 기록"])
+                self.assertTrue(all("result_path" not in r and "result_kind" not in r for r in rows))
+                self.assertEqual(rows[1]["destination"], str(self.root))
+
+    def test_invalid_or_link_bearing_targets_keep_only_the_safe_summary(self):
+        d = self.dialog
+        d.toggle.click()
+        path = str(self.root / "private.example")
+        d.record(self.job, "목록", "done", result_path=path, result_kind="directory")
+        summary = d.list.item(0).data(Qt.UserRole)
+        self.assertNotIn("result_path", summary)
+
+        rows = [dict(summary, result_path=target, result_kind=kind)
+                for target, kind in ((path, "directory"), (str(self.root.parent / "secret"), "file"),
+                                     (str(self.root / "secret.example" / ".." / "song.flac"), "file"),
+                                     (str(self.root / "invalid\x00name"), "file"), (None, "file"))]
+        rows.append(dict(summary, url=self.job.url))
+        d.settings.setValue("history/resultsV1", json.dumps(rows))
+        d.settings.sync()
+        restored = self.open_dialog()
+        self.assertEqual(restored.list.count(), 5)
+        self.assertEqual(json.loads(restored.settings.value("history/resultsV1")), [summary] * 5)
+
     def test_malformed_or_unknown_rows_are_ignored(self):
         settings = self.dialog.settings
         settings.setValue("history/enabled", True)

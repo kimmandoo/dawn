@@ -17,7 +17,7 @@ class ResultLocationTest(unittest.TestCase):
             root.mkdir()
             unrelated = Path(tmp)/'elsewhere.mp4'
             unrelated.touch()
-            self.assertEqual(result_location(str(root), [(None,str(unrelated)),(None,str(root/'missing.mp4'))], False), {})
+            self.assertEqual(result_location(str(root), [unrelated, root/'missing.mp4'], False), {})
             target = root/'강의, part 1.mp4'
             target.touch()
             with patch('dawn.results._select_file', return_value=True) as select, patch('PySide6.QtGui.QDesktopServices.openUrl') as open_url:

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import platform
 import sys
+from runpy import run_path
 from shutil import which
 
 from PyInstaller.utils.hooks import collect_data_files
@@ -101,6 +102,6 @@ else:
         icon="dawn/icon.icns",
         info_plist={
             "NSHighResolutionCapable": True,
-            "CFBundleShortVersionString": "0.5.1",
+            "CFBundleShortVersionString": run_path(str(_root / "dawn" / "__init__.py"))["__version__"],
         },
     )

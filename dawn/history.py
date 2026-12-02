@@ -3,6 +3,7 @@ import json
 import os
 import re
 from datetime import datetime, timezone
+from pathlib import PurePath
 
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import (
@@ -23,26 +24,40 @@ _FORMATS = {"mp4", "mp3", "m4a", "flac"}
 _FIELDS = {"title", "timestamp", "status", "format", "destination"}
 _WITH_TARGET = _FIELDS | {"result_path", "result_kind"}
 _LINK = re.compile(r"://|//[^\s/]|www\.|\b(?:[\w-]+\.)+[a-z]{2,}\b|\b(?:mailto|data|magnet):", re.I)
+_INVALID_TEXT = re.compile(r"[\x00\ud800-\udfff]")
 
 
 def _local_dir(value):
-    return os.path.isabs(value) and not value.startswith(("//", "\\\\")) and "\x00" not in value and "://" not in value
+    return (isinstance(value, str) and os.path.isabs(value) and not value.startswith(("//", "\\\\"))
+            and (os.name != "nt" or os.path.splitdrive(value)[0].endswith(":"))
+            and not _INVALID_TEXT.search(value) and "://" not in value)
 
 
 def _valid(row):
-    if not isinstance(row, dict) or row.keys() not in (_FIELDS, _WITH_TARGET) or not all(isinstance(v, str) for v in row.values()):
+    if (not isinstance(row, dict) or not _FIELDS <= row.keys() <= _WITH_TARGET
+            or not all(isinstance(row[k], str) and not _INVALID_TEXT.search(row[k]) for k in _FIELDS)):
         return False
     if row["status"] not in _STATUS or row["format"] not in _FORMATS or _LINK.search(row["title"]):
         return False
     if row["destination"] and not _local_dir(row["destination"]):
         return False
-    if "result_path" in row and (row["status"] != "done" or row["result_kind"] not in ("file", "directory")
-                                 or not inside_folder(row["result_path"], row["destination"])):
-        return False
     try:
         return datetime.fromisoformat(row["timestamp"]).tzinfo is not None
     except ValueError:
         return False
+
+
+def _safe_target(path, kind, destination):
+    if kind not in ("file", "directory") or not destination or not _local_dir(path):
+        return False
+    if ".." in path and ".." in PurePath(path).parts:
+        return False  # relpath would hide components of the original stored filename.
+    try:
+        relative = os.path.relpath(path, destination)
+    except ValueError:  # Different drives on Windows.
+        return False
+    stem = os.path.splitext(relative)[0] if kind == "file" else relative
+    return not _LINK.search(stem) and not any(c in relative for c in "?#=") and inside_folder(path, destination)
 
 
 def _time(row):
@@ -57,7 +72,7 @@ class HistoryDialog(QDialog):
         super().__init__(parent)
         self.settings = settings
         self.enabled = str(settings.value(_ENABLED, False)).lower() == "true"
-        self.remember_paths = settings.value(_PATHS, False, type=bool)
+        self.remember_paths = self.enabled and str(settings.value(_PATHS, False)).lower() == "true"
         self.setWindowTitle("다운로드 기록")
         self.setStyleSheet(STYLESHEET)
         self.resize(610, 460)
@@ -103,18 +118,33 @@ class HistoryDialog(QDialog):
         actions.addWidget(close)
         for button in self.findChildren(QPushButton):
             button.setAutoDefault(False)
-        if self.enabled:
+        if not self.enabled:
+            settings.remove(_RESULTS)
+            settings.remove(_PATHS)
+        elif settings.contains(_RESULTS):
             raw = settings.value(_RESULTS)
             try:
                 rows = json.loads(raw) if isinstance(raw, str) else None
             except (ValueError, RecursionError):
                 rows = None
+            changed = not isinstance(rows, list)
             if isinstance(rows, list):
                 for row in rows:
                     if _valid(row):
+                        if row.keys() != _FIELDS and not (
+                            self.remember_paths and row["status"] == "done"
+                            and _safe_target(row.get("result_path"), row.get("result_kind"), row["destination"])
+                        ):
+                            row.pop("result_path", None)
+                            row.pop("result_kind", None)
+                            changed = True
                         self._insert(self.list.count(), row)
                         if self.list.count() == _LIMIT:
                             break
+                changed |= self.list.count() != len(rows)
+            if changed:
+                self._save()
+                return
         self._refresh()
 
     def _insert(self, index, row):
@@ -134,10 +164,8 @@ class HistoryDialog(QDialog):
             title = f"{fmt.upper()} 다운로드"
         row = {"title": " ".join(title.split())[:300], "timestamp": datetime.now(timezone.utc).isoformat(),
                "status": status, "format": fmt, "destination": job.outdir if _local_dir(job.outdir) else ""}
-        if self.remember_paths and not private_title and status == "done" and result_kind in ("file", "directory") and inside_folder(result_path, row["destination"]):
-            relative = os.path.relpath(result_path, row["destination"])
-            if not _LINK.search(os.path.splitext(relative)[0]) and not any(c in relative for c in "?#="):
-                row.update(result_path=result_path, result_kind=result_kind)
+        if self.remember_paths and not private_title and status == "done" and _safe_target(result_path, result_kind, row["destination"]):
+            row.update(result_path=result_path, result_kind=result_kind)
         self._insert(0, row)
         if self.list.count() > _LIMIT:
             self.list.takeItem(_LIMIT)

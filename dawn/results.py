@@ -6,16 +6,16 @@ import sys
 def inside_folder(path, folder):
     if not path or not folder or not os.path.isabs(path):
         return False
-    root = os.path.normcase(os.path.realpath(folder))
     try:
+        root = os.path.normcase(os.path.realpath(folder))
         return os.path.commonpath((root, os.path.normcase(os.path.realpath(path)))) == root
-    except ValueError:  # Different drives on Windows.
+    except (OSError, ValueError):  # Malformed paths or different drives on Windows.
         return False
 
 
 def result_location(folder, files, playlist):
     directory = None
-    for _, path in files:
+    for path in files:
         path = os.path.abspath(path)
         if not inside_folder(path, folder) or not os.path.isfile(path):
             continue

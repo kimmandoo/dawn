@@ -61,10 +61,12 @@ class LoginFields(QWidget):
 
     def set_config(self, config):
         self.browser.setCurrentIndex(max(0, self.browser.findData(config.browser)))
-        self.file.setText(config.cookie_file or '')
+        path = config.cookie_file
+        self.file.setText(path if isinstance(path, str) and "\x00" not in path else "")
 
     def config(self):
-        return CookieConfig(self.browser.currentData(), self.file.text().strip() or None)
+        path = self.file.text()
+        return CookieConfig(self.browser.currentData(), path if path.strip() else None)
 
 
 class RetryDialog(QDialog):

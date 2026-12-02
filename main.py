@@ -18,10 +18,18 @@ def _selftest(argv: list[str]) -> int:
     parser.add_argument("url")
     parser.add_argument("--dpi-bypass", action="store_true")
     parser.add_argument("--outdir")
+    parser.add_argument("--start", default="")
+    parser.add_argument("--end", default="")
     parser.add_argument("--formats", nargs="+", choices=("mp3", "m4a", "flac"), default=["mp3"])
     args = parser.parse_args(argv)
 
     from dawn.downloader import DownloadJob, _FFMPEG_EXE, _js_runtimes, run_job
+    from dawn.sections import parse_section
+
+    try:
+        section = parse_section(args.start, args.end)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     if getattr(sys, "frozen", False):
         # A CI runner's PATH must not mask a missing runtime in the standalone app.
@@ -39,19 +47,21 @@ def _selftest(argv: list[str]) -> int:
     with destination as outdir:
         for codec in args.formats:
             job = DownloadJob(url=args.url, mode="audio", audio_codec=codec, quality="192",
-                              outdir=outdir, dpi_bypass=args.dpi_bypass)
-            last_event = None
+                              outdir=outdir, section=section, dpi_bypass=args.dpi_bypass)
+            result = {}
 
             def cb(d):
-                nonlocal last_event
-                last_event = d.get("event")
-                if last_event != "progress":
+                nonlocal result
+                result = d
+                if d.get("event") != "progress":
                     print("[selftest]", {key: value for key, value in d.items() if key != "thumb_data"})
 
             run_job(job, cb, threading.Event())
-            files = list(Path(outdir).glob(f"*.{codec}"))
-            ok = last_event == "done" and bool(files)
-            print(f"[selftest] {codec}: {'OK' if ok else 'FAIL'} | {files}")
+            path = Path(result.get("result_path", ""))
+            ok = (result.get("event") == "done" and result.get("result_kind") == "file"
+                  and path.suffix == f".{codec}" and path.resolve().is_relative_to(Path(outdir).resolve())
+                  and path.is_file() and path.stat().st_size > 0)
+            print(f"[selftest] {codec}: {'OK' if ok else 'FAIL'} | {path}")
             if not ok:
                 return 1
     return 0
