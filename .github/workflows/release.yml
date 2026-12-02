@@ -43,7 +43,7 @@ jobs:
       - name: Build
         run: python -m PyInstaller dawn.spec --noconfirm --clean
 
-      - name: Verify standalone Windows executable and local audio conversion
+      - name: Verify standalone Windows executable and embedded album artwork
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -53,7 +53,7 @@ jobs:
           }
           python scripts/smoke_packaged.py
 
-      - name: Verify packaged macOS DPI engine and local audio conversion
+      - name: Verify packaged macOS DPI engine and embedded album artwork
         if: runner.os == 'macOS'
         run: |
           test -x dist/Dawn.app/Contents/Frameworks/spoofdpi

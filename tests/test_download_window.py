@@ -1,6 +1,7 @@
 """Exercise the real Qt input, queue and worker without touching user settings."""
 import functools
 import http.server
+from io import BytesIO
 from pathlib import Path
 import tempfile
 import threading
@@ -9,6 +10,9 @@ import unittest
 from unittest.mock import patch
 import wave
 
+from mutagen.id3 import APIC
+from mutagen.wave import WAVE
+from PIL import Image
 from PySide6.QtCore import QLibraryInfo, QMimeData, QSettings, Qt, QUrl, QVersionNumber
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QKeySequence
 from PySide6.QtTest import QTest
@@ -223,6 +227,13 @@ class DownloadWindowTest(unittest.TestCase):
             with wave.open(str(self.root / f"{name}.wav"), "wb") as audio:
                 audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
                 audio.writeframes(bytes(16000))
+        jpeg = BytesIO()
+        with Image.new("RGB", (1600, 1600), "#2470B5") as cover:
+            cover.save(jpeg, "JPEG")
+        second_audio = WAVE(self.root / "second.wav")
+        second_audio.add_tags()
+        second_audio.tags.add(APIC(mime="image/jpeg", type=3, data=jpeg.getvalue()))
+        second_audio.save()
 
         class Handler(http.server.SimpleHTTPRequestHandler):
             def log_message(self, *args):
@@ -255,6 +266,7 @@ class DownloadWindowTest(unittest.TestCase):
                                      [row.status_lbl.text() for row in rows])
 
                 wait_for("done", "cancelled", "error")
+                self.assertIn("앨범아트", rows[0].status_lbl.text())
                 w.status_filter.setCurrentText("실패·취소")
                 w.search_edit.setText("MISSING")
                 self.assertEqual([w.list.item(i).isHidden() for i in range(3)], [True, True, False])
@@ -268,6 +280,10 @@ class DownloadWindowTest(unittest.TestCase):
                 rows[1].retry_btn.click()
                 self.assertTrue(w.list.item(1).isHidden())
                 wait_for("done", "done", "error")
+                preview = rows[1].icon.pixmap()
+                self.assertFalse(preview.isNull())
+                pixel = preview.toImage().pixelColor(preview.width() // 2, preview.height() // 2)
+                self.assertLessEqual(max(abs(a - b) for a, b in zip(pixel.getRgb(), (36, 112, 181))), 3)
                 self.assertCountEqual([(args.args[0].url, args.args[2]) for args in record.call_args_list],
                                       [(first, "done"), (second, "cancelled"), (missing, "error"), (second, "done")])
                 with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):

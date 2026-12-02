@@ -8,6 +8,8 @@ from collections import Counter
 from dataclasses import replace
 
 from PySide6.QtCore import (
+    QBuffer,
+    QIODevice,
     QItemSelection,
     QItemSelectionModel,
     QRectF,
@@ -21,7 +23,7 @@ from PySide6.QtCore import (
     Signal,
     Slot,
 )
-from PySide6.QtGui import QColor, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut, QTextCursor
+from PySide6.QtGui import QColor, QIcon, QImageReader, QKeySequence, QPainter, QPen, QPixmap, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -1375,14 +1377,15 @@ class MainWindow(QMainWindow):
             self._update_summary()
 
     def _set_thumb(self, row: JobRow, data: bytes) -> None:
-        """Decode artwork already fetched through the job's network route."""
-        pm = QPixmap()
-        pm.loadFromData(data)
+        """Decode only the display-sized preview; the embedded JPEG stays full resolution."""
+        buffer = QBuffer()
+        buffer.setData(data)
+        buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+        reader = QImageReader(buffer, b"jpeg")
+        reader.setScaledSize(QSize(64, 64))
+        pm = QPixmap.fromImage(reader.read())
         if pm.isNull():
             return
-        side = min(pm.width(), pm.height())
-        pm = pm.copy((pm.width() - side) // 2, (pm.height() - side) // 2, side, side)
-        pm = pm.scaled(64, 64, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         pm.setDevicePixelRatio(2)
         row.icon.setPixmap(pm)
 

@@ -6,16 +6,23 @@ import functools
 import hashlib
 import http.server
 import os
+from io import BytesIO
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
-from PIL import Image
+from mutagen.flac import FLAC
+from mutagen.id3 import APIC, ID3
 from mutagen.mp3 import MP3
+from mutagen.mp4 import MP4, MP4Cover
+from PIL import Image
+from yt_dlp import YoutubeDL
 
+from dawn.artwork import select_cover
 from dawn.downloader import DownloadJob, _FFMPEG_EXE, run_job
 
 
@@ -32,6 +39,32 @@ class DownloadFormatsTest(unittest.TestCase):
             str(source / "sample.mp4"),
         ], check=True)
         Image.new("RGB", (320, 180), "#EAC674").save(source / "cover.jpg")
+        # A real, tagged audio source: its front cover is better than the page's poster.
+        subprocess.run([
+            _FFMPEG_EXE, "-hide_banner", "-loglevel", "error", "-i", str(source / "sample.mp4"),
+            "-vn", "-c:a", "libmp3lame", str(source / "record.mp3"),
+        ], check=True)
+        front = BytesIO()
+        Image.new("RGB", (1600, 1600), "#638AAE").save(front, "JPEG", quality=96)
+        cls.front = front.getvalue()
+        tags = ID3(source / "record.mp3")
+        tags.add(APIC(mime="image/jpeg", type=4, desc="Back", data=(source / "cover.jpg").read_bytes()))
+        tags.add(APIC(mime="image/jpeg", type=3, desc="Front", data=cls.front))
+        tags.save(source / "record.mp3")
+        (source / "record.html").write_text(
+            '<html><head><title>Record</title></head><body>'
+            '<video src="record.mp3" poster="cover.jpg"></video></body></html>', encoding="utf-8",
+        )
+        (source / "mixed.html").write_text(
+            '<html><head><title>Mixed album</title></head><body>'
+            '<video src="record.mp3"></video><video src="sample.mp4" poster="cover.jpg"></video>'
+            '</body></html>', encoding="utf-8",
+        )
+        (source / "truncated.jpg").write_bytes(cls.front[:1024])
+        Image.new("RGB", (16, 12), "#808080").save(source / "placeholder.jpg")
+        Image.new("RGB", (256, 256), "#5B986F").save(source / "protected.jpg")
+        cls.protected = (source / "protected.jpg").read_bytes()
+        Image.new("RGB", (1850, 1700), "#88B07B").save(source / "large.jpg", progressive=True)
         (source / "watch.html").write_text(
             '<html><head><title>Sample</title></head><body>'
             '<video src="sample.mp4" poster="cover.jpg"></video></body></html>',
@@ -46,6 +79,9 @@ class DownloadFormatsTest(unittest.TestCase):
         class Handler(http.server.SimpleHTTPRequestHandler):
             def do_GET(self):
                 cls.requests[self.path] += 1
+                if self.path == "/protected.jpg" and self.headers.get("X-Art-Token") != "album":
+                    self.send_error(403)
+                    return
                 super().do_GET()
             def log_message(self, *args):
                 pass
@@ -132,6 +168,125 @@ class DownloadFormatsTest(unittest.TestCase):
         self.assertEqual(self.requests["/cover.jpg"], 1)
         audio = MP3(next(self.output.glob("*.mp3")))
         self.assertEqual(audio.tags.getall("APIC")[0].mime, "image/jpeg")
+        with Image.open(BytesIO(audio.tags.getall("APIC")[0].data)) as image:
+            self.assertEqual(image.size, (180, 180))  # Cropped, not upscaled.
+
+    def test_converted_audio_keeps_the_original_front_cover(self):
+        for codec in ("mp3", "m4a", "flac"):
+            with self.subTest(codec=codec):
+                result = self.download(replace(self.job, url=self.base_url + "/record.html",
+                                               mode="audio", audio_codec=codec, quality="0"))[-1]
+                path = Path(result["result_path"])
+                self.assertEqual(path.suffix, "." + codec)
+                if codec == "mp3":
+                    audio = MP3(path)
+                    self.assertEqual(audio.tags.version[:2], (2, 3))
+                    front, = audio.tags.getall("APIC")
+                    self.assertEqual((front.type, front.mime), (3, "image/jpeg"))
+                    data = front.data
+                elif codec == "m4a":
+                    audio = MP4(path)
+                    front, = audio["covr"]
+                    self.assertEqual(front.imageformat, MP4Cover.FORMAT_JPEG)
+                    data = front
+                else:
+                    audio = FLAC(path)
+                    front, = audio.pictures
+                    self.assertEqual((front.type, front.mime, front.depth), (3, "image/jpeg", 24))
+                    self.assertEqual((front.width, front.height), (1600, 1600))
+                    data = front.data
+                self.assertGreater(audio.info.length, 0.5)
+                self.assertEqual(hashlib.sha256(data).digest(), hashlib.sha256(self.front).digest())
+                self.assertNotIn("앨범아트", result.get("message", ""))
+
+    def test_missing_cover_warns_without_using_or_deleting_sibling_image(self):
+        sibling = self.output / "sample.jpg"
+        sibling.write_bytes(self.front)
+        events = self.download(replace(self.job, mode="audio", quality="0"))
+        audio = MP3(events[-1]["result_path"])
+        self.assertGreater(audio.info.length, 0.5)
+        self.assertFalse(audio.tags.getall("APIC"))
+        self.assertIn("앨범아트", events[-1]["message"])
+        self.assertTrue(any(e["event"] == "warn" and e.get("message") for e in events))
+        self.assertNotIn("tag+art", [e.get("name") for e in events if e["event"] == "pp"])
+        self.assertEqual(hashlib.sha256(sibling.read_bytes()).digest(), hashlib.sha256(self.front).digest())
+
+    def test_tag_write_error_warns_without_losing_audio_or_claiming_success(self):
+        # File permissions do not deterministically deny a write on every platform.
+        with patch.object(ID3, "save", side_effect=OSError("art write denied")):
+            events = self.download(replace(self.job, url=self.base_url + "/watch.html",
+                                           mode="audio", quality="0"))
+        audio = MP3(events[-1]["result_path"])
+        self.assertGreater(audio.info.length, 0.5)
+        self.assertFalse(audio.tags and audio.tags.getall("APIC"))
+        self.assertIn("앨범아트", events[-1]["message"])
+        self.assertTrue(any(e["event"] == "warn" and "art write denied" in e["message"] for e in events))
+        self.assertNotIn("tag+art", [e.get("name") for e in events if e["event"] == "pp"])
+
+    def test_preferred_thumbnail_falls_back_on_actual_response_and_dimensions(self):
+        with YoutubeDL({"quiet": True, "proxy": ""}) as client:
+            for path in ("missing.jpg", "truncated.jpg", "placeholder.jpg"):
+                with self.subTest(preferred=path):
+                    info = {"thumbnails": [
+                        {"url": self.base_url + "/protected.jpg", "width": 256, "height": 256,
+                         "http_headers": {"X-Art-Token": "album"}},
+                        {"url": self.base_url + "/" + path, "width": 1920, "height": 1080},
+                    ]}
+                    cover = select_cover(info, client, threading.Event())
+                    self.assertIsNotNone(cover)
+                    self.assertEqual(cover.edge, 256)
+                    self.assertEqual(cover.jpeg, self.protected)
+
+    def test_better_online_cover_replaces_embedded_and_becomes_baseline_jpeg(self):
+        info = {"thumbnail": self.base_url + "/large.jpg"}
+        with YoutubeDL({"quiet": True, "proxy": ""}) as client:
+            cover = select_cover(info, client, threading.Event(),
+                                 original_path=Path(self.source_tmp.name) / "record.mp3")
+        self.assertIsNotNone(cover)
+        with Image.open(BytesIO(cover.jpeg)) as image:
+            self.assertEqual((image.format, image.mode, image.size), ("JPEG", "RGB", (1700, 1700)))
+            self.assertFalse(image.info.get("progression"))
+
+    def test_large_master_is_not_resized_until_conversion_is_needed(self):
+        source = Path(self.source_tmp.name)
+        with tempfile.TemporaryDirectory(dir=source) as tmp, Image.new("RGB", (4200, 4200), "#597194") as master:
+            folder = Path(tmp)
+            master.save(folder / "master.jpg", quality=96)
+            master.save(folder / "web.png")
+            for name, edge in (("master.jpg", 4200), ("web.png", 4096)):
+                with self.subTest(name=name):
+                    (folder / "track.html").write_text(
+                        f'<html><body><video src="../sample.mp4" poster="{name}"></video></body></html>',
+                        encoding="utf-8")
+                    events = self.download(replace(self.job, mode="audio", quality="0", dedup=False,
+                                                   url=f"{self.base_url}/{folder.name}/track.html"))
+                    pic, = MP3(events[-1]["result_path"]).tags.getall("APIC")
+                    with Image.open(BytesIO(pic.data)) as saved:
+                        self.assertEqual((saved.format, saved.size), ("JPEG", (edge, edge)))
+                    if name == "master.jpg":
+                        self.assertEqual(pic.data, (folder / name).read_bytes())
+
+    def test_video_cover_remains_a_playable_attached_picture(self):
+        events = self.download(replace(self.job, url=self.base_url + "/watch.html"))
+        path = events[-1]["result_path"]
+        self.assert_video(path)
+        picture = subprocess.run([
+            _FFMPEG_EXE, "-v", "error", "-i", path, "-map", "0:v:1", "-c", "copy",
+            "-frames:v", "1", "-f", "image2pipe", "-",
+        ], check=True, capture_output=True).stdout
+        self.assertEqual(picture, MP4(path)["covr"][0])
+        with Image.open(BytesIO(picture)) as cover:
+            self.assertEqual(cover.size, (180, 180))
+
+    def test_playlist_audio_uses_each_entries_own_cover(self):
+        result = self.download(replace(self.job, url=self.base_url + "/mixed.html",
+                                       playlist=True, mode="audio", quality="0"))[-1]
+        first, second = sorted(Path(result["result_path"]).glob("*.mp3"))
+        first_pic, = MP3(first).tags.getall("APIC")
+        self.assertEqual(hashlib.sha256(first_pic.data).digest(), hashlib.sha256(self.front).digest())
+        second_pic, = MP3(second).tags.getall("APIC")
+        with Image.open(BytesIO(second_pic.data)) as image:
+            self.assertEqual(image.size, (180, 180))
 
     def test_playlist_reveals_actual_directory_instead_of_first_video(self):
         result = self.download(replace(self.job, url=self.base_url + "/lessons.html", playlist=True, dedup=False))[-1]

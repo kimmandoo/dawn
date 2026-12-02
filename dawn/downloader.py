@@ -11,8 +11,12 @@ from dataclasses import dataclass, field, replace
 from typing import Callable, Optional
 
 import yt_dlp
-from yt_dlp.networking import Request
+from mutagen import MutagenError
+from mutagen.mp4 import MP4, MP4Cover
+from yt_dlp.postprocessor.common import PostProcessor
+from yt_dlp.postprocessor.ffmpeg import FFmpegExtractAudioPP
 
+from .artwork import select_cover, write_audio_tags
 from .bypass import bypass_connection
 from .results import result_location
 
@@ -217,11 +221,6 @@ def _ydl_opts(job: DownloadJob) -> dict:
     if job.mode == "audio":
         opts["format"] = "ba/b"
         opts["final_ext"] = job.audio_codec
-        opts["writethumbnail"] = True  # yt-dlp fetches w/ its cookies+proxy → more reliable than raw urllib
-        pp = {"key": "FFmpegExtractAudio", "preferredcodec": job.audio_codec}
-        if job.audio_codec != "flac":  # lossless: bitrate flag is meaningless
-            pp["preferredquality"] = job.quality
-        opts["postprocessors"] = [pp]
     else:
         opts["format"] = _format_selector(job.quality)
         opts["merge_output_format"] = "mp4"
@@ -250,45 +249,51 @@ def _ydl_opts(job: DownloadJob) -> dict:
     return opts
 
 
-def _best_thumbnail_url(info: dict, client: yt_dlp.YoutubeDL) -> Optional[str]:
-    """Pick the highest-resolution thumbnail. On YouTube the declared list
-    often omits maxresdefault.jpg, so probe it first."""
-    vid = info.get("id")
-    extractor = (info.get("extractor_key") or "").lower()
-    if vid and "youtube" in extractor:
-        yield_url = f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg"
+class _MediaCoverPP(PostProcessor):
+    def __init__(self, ydl, job, progress, cancel):
+        super().__init__()  # add_post_processor binds the downloader and its hooks once.
+        self.progress = progress
+        self.cancel = cancel
+        self.issue_count = 0
+        self.completion_note = ""
+        self.extract_audio = FFmpegExtractAudioPP(
+            ydl, preferredcodec=job.audio_codec,
+            preferredquality=None if job.audio_codec == "flac" else job.quality,
+        ) if job.mode == "audio" else None
+
+    def _warn(self, message):
+        self.issue_count += 1
+        self.completion_note = message if self.issue_count == 1 else f"앨범아트를 저장하지 못한 항목이 {self.issue_count}개 있어요."
+        self.progress({"event": "warn", "message": message})
+
+    def run(self, info):
+        if self.cancel.is_set():
+            raise Cancelled()
+        obsolete, info = self.extract_audio.run(info) if self.extract_audio else ([], info)
+        path = info["filepath"]
+        # FFmpeg strips attached pictures when extracting audio. Its original
+        # input is still here until we return the deletion list to yt-dlp.
+        cover = select_cover(info, self._downloader, self.cancel, original_path=obsolete[0] if obsolete else path)
+        if self.cancel.is_set():
+            raise Cancelled()
+        self.progress({"event": "title", "title": info.get("title") or info.get("id") or "",
+                       "thumb_data": cover.jpeg if cover else None})
         try:
-            req = Request(yield_url, method="HEAD", headers={"User-Agent": "Mozilla/5.0"})
-            with client.urlopen(req) as r:
-                if r.status == 200:
-                    return yield_url
-        except Exception:
-            pass
-    thumbs = info.get("thumbnails") or []
-    if not thumbs:
-        return info.get("thumbnail")
-    best = max(thumbs, key=lambda t: (t.get("width") or 0) * (t.get("height") or 0))
-    if (best.get("width") or 0) < 1:  # resolution unknown -> trust order: last is best
-        best = thumbs[-1]
-    return best.get("url") or info.get("thumbnail")
+            if self.extract_audio:
+                write_audio_tags(path, info, cover)
+                if cover:
+                    self.progress({"event": "pp", "name": "tag+art"})
+                else:
+                    self._warn("사용할 수 있는 앨범아트가 없어 음원만 저장했어요.")
+            elif cover and path.lower().endswith(".mp4"):
+                video = MP4(path)
+                video["covr"] = [MP4Cover(cover.jpeg, imageformat=MP4Cover.FORMAT_JPEG)]
+                video.save()
+                self.progress({"event": "pp", "name": "cover"})
+        except (OSError, MutagenError) as exc:
+            self._warn(f"미디어는 저장했지만 앨범아트·태그를 기록하지 못했어요: {exc}")
+        return obsolete, info
 
-
-def _fetch_thumbnail(info: dict, client: yt_dlp.YoutubeDL) -> Optional[bytes]:
-    if "__dawn_thumbnail" in info:
-        return info["__dawn_thumbnail"]
-    raw = next((data for _, path in _final_files(info)
-                if (data := _sidecar_thumbnail(path))), None)
-    if raw is None:
-        url = _best_thumbnail_url(info, client)
-        if url:
-            try:
-                req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                with client.urlopen(req) as response:
-                    raw = response.read()
-            except Exception:
-                pass
-    info["__dawn_thumbnail"] = raw
-    return raw
 
 _PLAYER_CLIENTS = [["default"], ["android"], ["ios"], ["tv"]]
 
@@ -306,7 +311,7 @@ def _try_download(
     pp_hooks: list,
     cancel: threading.Event,
     tempdir: str,
-) -> tuple[Optional[dict], bool]:
+) -> tuple[Optional[dict], bool, str]:
     """Download, retrying with alternate YouTube player clients when the
     current IP is bot-gated on the default (web) client."""
     last_exc: Optional[Exception] = None
@@ -321,9 +326,11 @@ def _try_download(
             opts["extractor_args"] = {"youtube": {"player_client": clients}}
         try:
             with _DownloadYDL(opts) as ydl:
+                covers = _MediaCoverPP(ydl, job, progress, cancel)
+                ydl.add_post_processor(covers)
                 progress({"event": "info", "phase": "extract"})
                 info = ydl.extract_info(job.url, download=True)
-                return info, ydl.archive_skipped
+                return info, ydl.archive_skipped, covers.completion_note
         except Cancelled:
             raise
         except Exception as e:  # noqa: BLE001
@@ -358,296 +365,6 @@ def _final_files(info: dict):
             yield info, os.path.normpath(path)
     for entry in info.get("entries") or []:
         yield from _final_files(entry)
-
-
-def _tag_audio_files(info: dict, progress: ProgressCb, cancel: threading.Event, client: yt_dlp.YoutubeDL) -> None:
-    for ent, path in _final_files(info):
-        if cancel.is_set():
-            raise Cancelled()
-        ext = os.path.splitext(path)[1].lower()
-        if ext not in (".mp3", ".m4a", ".flac") or not os.path.exists(path):
-            continue
-        try:
-            raw = _fetch_thumbnail(ent, client) or _sidecar_thumbnail(path)
-            jpeg = _square_jpeg(raw) if raw else None
-            if ext == ".mp3":
-                embed_audio_metadata(path, ent, jpeg)
-            elif ext == ".m4a":
-                embed_m4a_metadata(path, ent, jpeg)
-            else:
-                embed_flac_metadata(path, ent, jpeg)
-            _remove_sidecar_thumbs(path)
-            progress({"event": "pp", "name": "tag+art", "path": path})
-            if jpeg is None:
-                progress({"event": "warn", "message": "앨범아트를 가져오지 못했습니다"})
-        except Cancelled:
-            raise
-        except Exception:
-            pass  # tagging must never fail the download
-
-
-def _sidecar_thumbnail(media_path: str) -> Optional[bytes]:
-    """Read the thumbnail yt-dlp's writethumbnail saved beside the file
-    (same basename, image ext). Returns bytes or None."""
-    stem = os.path.splitext(media_path)[0]
-    for ext in (".webp", ".jpg", ".jpeg", ".png"):
-        p = stem + ext
-        try:
-            if os.path.exists(p):
-                with open(p, "rb") as f:
-                    return f.read()
-        except OSError:
-            pass
-    return None
-
-
-def _remove_sidecar_thumbs(media_path: str) -> None:
-    stem = os.path.splitext(media_path)[0]
-    for ext in (".webp", ".jpg", ".jpeg", ".png"):
-        try:
-            os.remove(stem + ext)
-        except OSError:
-            pass
-
-
-def _embed_video_covers(info: dict, progress: ProgressCb, cancel: threading.Event, client: yt_dlp.YoutubeDL) -> None:
-    """Attach square-cropped thumbnail as MP4 cover art (attached_pic) so
-    players show it as the poster during playback too."""
-    import subprocess
-    import tempfile
-
-    for ent, path in _final_files(info):
-        if cancel.is_set():
-            raise Cancelled()
-        if not path.lower().endswith(".mp4") or not os.path.exists(path):
-            continue
-        try:
-            raw = _fetch_thumbnail(ent, client) or _sidecar_thumbnail(path)
-            jpeg = _square_jpeg(raw) if raw else None
-            _remove_sidecar_thumbs(path)
-            if not jpeg:
-                continue
-            fd, jpg = tempfile.mkstemp(suffix=".jpg")
-            with os.fdopen(fd, "wb") as f:
-                f.write(jpeg)
-            tmp = path + ".cov.mp4"
-            rc = subprocess.run(
-                [_FFMPEG_EXE, "-y", "-i", path, "-i", jpg,
-                 "-map", "0", "-map", "1", "-c", "copy",
-                 "-disposition:v:1", "attached_pic", tmp],
-                capture_output=True,
-            ).returncode
-            os.unlink(jpg)
-            if rc == 0 and os.path.exists(tmp):
-                os.replace(tmp, path)
-                progress({"event": "pp", "name": "cover", "path": path})
-            else:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-        except Cancelled:
-            raise
-        except Exception:
-            pass  # cover must never fail the download
-
-# ---------------------------------------------------------------------------
-# Album art: fetch thumbnail -> center-crop to square -> embed via mutagen.
-# ---------------------------------------------------------------------------
-
-
-def _square_jpeg(img_bytes: bytes, size: int = 1280) -> Optional[bytes]:
-    """Letterbox-strip → center-crop to a square → JPEG.
-    YouTube hq/sddefault thumbnails bake black bars into the image; a naive
-    square crop keeps them, so scan for near-black top/bottom rows first."""
-    import io
-
-    from PIL import Image
-
-    try:
-        img = Image.open(io.BytesIO(img_bytes))
-        img.load()
-        if img.mode not in ("RGB", "L"):
-            img = img.convert("RGB")
-        elif img.mode == "L":
-            img = img.convert("RGB")
-
-        # ---- letterbox / pillarbox detection ----
-        W, H = img.size
-        gw = 160
-        gh = max(1, int(H * gw / W))
-        gray = img.convert("L").resize((gw, gh), Image.BILINEAR)
-        px = list(gray.getdata())
-        row_mean = [sum(px[r * gw : (r + 1) * gw]) / gw for r in range(gh)]
-        col_mean = [sum(px[c::gw]) / gh for c in range(gw)] if gh else []
-        THRESH = 16  # near-black
-
-        top = 0
-        while top < gh and row_mean[top] < THRESH:
-            top += 1
-        bot = gh
-        while bot > top and row_mean[bot - 1] < THRESH:
-            bot -= 1
-        left = 0
-        while left < gw and col_mean[left] < THRESH:
-            left += 1
-        right = gw
-        while right > left and col_mean[right - 1] < THRESH:
-            right -= 1
-
-        # only crop bars >3% of that dimension — avoids eating legit dark content
-        y0 = int(top / gh * H) if top > gh * 0.03 else 0
-        y1 = int(bot / gh * H) if (gh - bot) > gh * 0.03 else H
-        x0 = int(left / gw * W) if left > gw * 0.03 else 0
-        x1 = int(right / gw * W) if (gw - right) > gw * 0.03 else W
-        if y1 - y0 < H * 0.4:  # never crop below 40% height — pathological
-            y0, y1 = 0, H
-        if x1 - x0 < W * 0.4:
-            x0, x1 = 0, W
-        if (x0, y0, x1, y1) != (0, 0, W, H):
-            img = img.crop((x0, y0, x1, y1))
-
-        # ---- center square crop ----
-        w, h = img.size
-        side = min(w, h)
-        left, top = (w - side) // 2, (h - side) // 2
-        img = img.crop((left, top, left + side, top + side))
-        if side > size:
-            img = img.resize((size, size), Image.LANCZOS)
-        buf = io.BytesIO()
-        img.save(buf, "JPEG", quality=92)
-        return buf.getvalue()
-    except Exception:
-        return None
-
-
-def embed_audio_metadata(mp3_path: str, info: dict, cover_jpeg: Optional[bytes]) -> None:
-    """Write ID3 title/artist/album + square cover art into an mp3."""
-    from mutagen.id3 import APIC, ID3, ID3NoHeaderError, TALB, TDRC, TIT2, TPE1
-    from mutagen.id3 import ID3TimeStamp
-    from mutagen.mp3 import MP3
-
-    try:
-        audio = MP3(mp3_path)
-    except Exception:
-        return
-    try:
-        tags = audio.tags
-        if tags is None:
-            raise ID3NoHeaderError()
-    except ID3NoHeaderError:
-        audio.add_tags()
-        tags = audio.tags
-    title = info.get("track") or info.get("title")
-    artist = (
-        info.get("artist")
-        or info.get("creator")
-        or info.get("uploader")
-        or info.get("channel")
-    )
-    album = info.get("album") or info.get("playlist") or info.get("playlist_title")
-    if title:
-        tags.delall("TIT2")
-        tags.add(TIT2(encoding=3, text=[str(title)]))
-    if artist:
-        tags.delall("TPE1")
-        tags.add(TPE1(encoding=3, text=[str(artist)]))
-    if album:
-        tags.delall("TALB")
-        tags.add(TALB(encoding=3, text=[str(album)]))
-    upload_date = str(info.get("upload_date") or "")  # 'YYYYMMDD'
-    if len(upload_date) == 8:
-        tags.delall("TDRC")
-        tags.add(
-            TDRC(
-                encoding=3,
-                text=[ID3TimeStamp(f"{upload_date[:4]}-{upload_date[4:6]}-{upload_date[6:]}")],
-            )
-        )
-    if cover_jpeg:
-        tags.delall("APIC")
-        tags.add(
-            APIC(
-                encoding=3,
-                mime="image/jpeg",
-                type=3,  # cover (front)
-                desc="Cover",
-                data=cover_jpeg,
-            )
-        )
-    try:
-        tags.save(mp3_path, v2_version=3)
-    except Exception:
-        pass
-
-
-def _meta(info: dict):
-    """Shared title/artist/album/date extraction."""
-    title = info.get("track") or info.get("title")
-    artist = (
-        info.get("artist")
-        or info.get("creator")
-        or info.get("uploader")
-        or info.get("channel")
-    )
-    album = info.get("album") or info.get("playlist") or info.get("playlist_title")
-    date = str(info.get("upload_date") or "")  # 'YYYYMMDD'
-    date = f"{date[:4]}-{date[4:6]}-{date[6:]}" if len(date) == 8 else None
-    return title, artist, album, date
-
-
-def embed_m4a_metadata(path: str, info: dict, cover_jpeg: Optional[bytes]) -> None:
-    """MP4 atoms: ©nam/©ART/©alb/©day + covr artwork."""
-    from mutagen.mp4 import MP4, MP4Cover
-
-    audio = MP4(path)
-    title, artist, album, date = _meta(info)
-    if title:
-        audio["©nam"] = [title]
-    if artist:
-        audio["©ART"] = [artist]
-        audio["aART"] = [artist]
-    if album:
-        audio["©alb"] = [album]
-    if date:
-        audio["©day"] = [date]
-    if cover_jpeg:
-        audio["covr"] = [MP4Cover(cover_jpeg, imageformat=MP4Cover.FORMAT_JPEG)]
-    audio.save()
-
-
-def embed_flac_metadata(path: str, info: dict, cover_jpeg: Optional[bytes]) -> None:
-    """Vorbis comments + Picture block."""
-    from mutagen.flac import FLAC, Picture
-
-    audio = FLAC(path)
-    title, artist, album, date = _meta(info)
-    if title:
-        audio["title"] = title
-    if artist:
-        audio["artist"] = artist
-    if album:
-        audio["album"] = album
-    if date:
-        audio["date"] = date
-    if cover_jpeg:
-        from io import BytesIO
-
-        from PIL import Image
-
-        pic = Picture()
-        pic.type = 3
-        pic.mime = "image/jpeg"
-        pic.desc = "Cover"
-        pic.data = cover_jpeg
-        try:
-            with Image.open(BytesIO(cover_jpeg)) as im:
-                pic.width, pic.height = im.size
-        except Exception:
-            pass
-        audio.clear_pictures()
-        audio.add_picture(pic)
-    audio.save()
 
 
 # ---------------------------------------------------------------------------
@@ -712,7 +429,7 @@ def run_job(
                 job = replace(job, proxy=detect_local_proxy())
             if cancel.is_set():
                 raise Cancelled()
-            info, archive_skipped = _try_download(
+            info, archive_skipped, artwork_note = _try_download(
                 job, progress, [progress_hook], [pp_hook], cancel, tempdir
             )
             if archive_skipped and not any(_final_files(info)):
@@ -722,25 +439,13 @@ def run_job(
                 return
             if not info:
                 raise RuntimeError("다운로드할 항목을 가져오지 못했어요.")
-            if info:
-                # Artwork requests must use the same route as the media download.
-                options = _ydl_opts(job)
-                options["socket_timeout"] = 20
-                with yt_dlp.YoutubeDL(options) as client:
-                    title = info.get("title") or info.get("id") or ""
-                    if title:
-                        progress({
-                            "event": "title",
-                            "title": title,
-                            "thumb_data": _fetch_thumbnail(info, client),
-                        })
-                    if job.mode == "audio":
-                        _tag_audio_files(info, progress, cancel, client)
-                    else:
-                        _embed_video_covers(info, progress, cancel, client)
+            if info.get("entries") is not None and info.get("title"):
+                progress({"event": "title", "title": info["title"]})
             if cancel.is_set():
                 raise Cancelled()
         result = result_location(job.outdir, _final_files(info), job.playlist or info.get("entries") is not None)
+        if artwork_note:
+            result["message"] = artwork_note
         progress({"event": "done", **result})
     except Cancelled:
         progress({"event": "cancelled"})
